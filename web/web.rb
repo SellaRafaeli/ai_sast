@@ -657,11 +657,17 @@ ensure
   save_calls(id, tag, calls, saved) if calls
 end
 
+# Routes of a scan the LLM can read: they have code (scans traced before `chars` was kept count as having it).
+def routes_with_code(scan) = (scan["routes"] || []).reject { |r| r["chars"] == 0 }
+
 # Routes of a scan that still need the LLM: they have code to read and no result yet (reused, or from a single run).
 def routes_to_analyze(scan)
   have = (scan["findings"] || []).map { |f| f["route"] }
-  (scan["routes"] || []).reject { |r| r["chars"] == 0 || have.include?(r["route"]) }
+  routes_with_code(scan).reject { |r| have.include?(r["route"]) }
 end
+
+# The model the "Run the analysis" dropdown starts on, until the scan has one of its own (a key of LLM.menu).
+ANALYSIS_DEFAULT_MODEL = "gpt-6-luna:decisions"
 
 # 3. ANALYZE: the LLM scores every route that has no result yet, from the contexts kept in `scan_routes`.
 # The model is the one picked under the "Run the analysis" button, kept on the scan as analysis_model (a key of LLM.menu).
@@ -672,10 +678,12 @@ def analyze(id)
   update(id, "status" => "analyzing", "model" => LLM.menu_describe(model), "analysis_started_at" => Time.now.utc,
              "analysis_finished_at" => nil, "analysis_error" => nil, "partial_findings" => [], "partial_count" => 0, "reviewing" => [])
   traces = load_traces(id) or raise "the saved trace is gone; please scan the repo again"
-  todo_routes = routes_to_analyze(doc).map { |r| r["route"] }
+  # rerun_all: every route again, replacing cached results (they stay until the new ones arrive, and if it fails)
+  todo_routes = (doc["analysis_rerun_all"] ? routes_with_code(doc) : routes_to_analyze(doc)).map { |r| r["route"] }
   todo = traces.select { |t| todo_routes.include?(t["route"]) }
-  kept = doc["findings"] || []
-  event(id, "Analysis started", "#{todo.size} routes to review#{kept.any? ? "; #{kept.size} already have results" : ''}.", send_email: false)
+  kept = doc["analysis_rerun_all"] ? [] : doc["findings"] || []
+  event(id, "Analysis started", "#{todo.size} routes to review#{kept.any? ? "; #{kept.size} already have results" : ''}" \
+                                "#{doc['analysis_rerun_all'] ? ', cached results included' : ''}.", send_email: false)
   # analyze_bola.rb appends each batch's verdicts to a file as soon as the batch finishes; run_analyzer copies them
   # into the scan every 2 seconds so the page can show results while the rest are still being reviewed.
   append_log(id, "\n[analysis] #{todo.size} routes with #{LLM.menu_name(model)}\n")
@@ -1338,18 +1346,21 @@ post "/scans" do
   redirect to("/scans/#{id}")
 end
 
-# The second button: run the LLM analysis on a finished trace.
+# The second button: run the LLM analysis on a finished trace. On a scan that's done it runs again: only routes without
+# a result, or with rerun_all=1 every route, cached results (reused from the previous scan, or from a single run) included.
 post "/scans/:id/analyze" do
   scan = find_scan!(params[:id])
-  if scan["status"] == "traced" && !analysis_off_reason && JOBS.size < MAX_QUEUE
-    # Only one click wins: the update matches only while the scan is still "traced".
-    res = SCANS.update_one({ _id: scan["_id"], status: "traced" },
+  rerun = params[:rerun_all] == "1"
+  if %w[traced done].include?(scan["status"]) && !analysis_off_reason && JOBS.size < MAX_QUEUE && trace_kept?(scan["_id"])
+    # Only one click wins: the update matches only while the scan is still in the status it was read in.
+    res = SCANS.update_one({ _id: scan["_id"], status: scan["status"] },
                            { "$set" => { status: "analysis_queued", analysis_requested_by: current_user,
-                                         analysis_model: LLM.menu_key(params[:model]) } })
+                                         analysis_model: LLM.menu_key(params[:model]), analysis_rerun_all: rerun,
+                                         analysis_note: nil } })
     if res.modified_count == 1
-      todo = routes_to_analyze(scan).size
+      todo = (rerun ? routes_with_code(scan) : routes_to_analyze(scan)).size
       event(scan["_id"], "Analysis requested", "#{who} asked for the analysis with #{LLM.menu_name(params[:model])}: " \
-                                               "about #{llm_calls(todo)} LLM calls for #{todo} routes.", by: current_user)
+                                               "#{todo} routes#{rerun ? ', cached results included' : ''}.", by: current_user)
       JOBS << [:analyze, scan["_id"]]
     end
   end
@@ -1812,6 +1823,9 @@ __END__
   .cta-model { padding: 7px 10px; font: 600 13px/1.2 Inter, sans-serif; border-radius: 10px; cursor: pointer; color: #fff;
                border: 1px solid rgba(255,255,255,.45); background: rgba(25,23,43,.28); }
   .cta-model option { color: #19172b; background: #fff; }
+  .cta-check { display: flex; align-items: center; gap: 7px; max-width: 230px; font-size: 13px; font-weight: 600; line-height: 1.3; cursor: pointer; }
+  .cta-check input { width: 15px; height: 15px; margin: 0; flex: none; accent-color: #fff; cursor: pointer; }
+  .cta.cta-again { margin-top: 16px; }
   .live-routes .since { color: var(--muted); font-size: 12px; font-weight: 500; }
 
   /* event timeline */
@@ -1991,22 +2005,7 @@ __END__
 
   <% if s['status'] == 'traced' %>
     <% if present?(s['analysis_error']) %><div class="notice bad">Last analysis attempt failed: <%= h s['analysis_error'] %></div><% end %>
-    <form class="card cta" method="post" action="/scans/<%= h s['_id'] %>/analyze">
-      <div class="text">
-        <h3>Trace complete. Ready for frontier analysis 🧠</h3>
-        <p>Our frontier model reads each route's traced code and scores how likely it is to let one user reach another user's data.
-           <%= todo %> routes to review, about <%= llm_calls(todo) %> LLM calls, usually a minute or two.<%
-           kept = routes.size - todo %><% if kept.positive? && findings %> The other <%= findings.size %> already have results<%=
-           cmp && cmp['reused'].to_i.positive? ? " (#{cmp['reused']} reused from the previous scan, where their code was identical)" : '' %>.<% end %></p>
-      </div>
-      <div class="cta-run">
-        <button type="submit">Run the analysis ✨</button>
-        <% picked = LLM.menu_key(s['analysis_model']) %>
-        <select class="cta-model" name="model" aria-label="Model to run the analysis on">
-          <% LLM.menu.each do |key, text| %><option value="<%= h key %>"<%= ' selected' if key == picked %>><%= h text %></option><% end %>
-        </select>
-      </div>
-    </form>
+    <%= erb :analyze_form, layout: false, locals: { s: s, todo: todo, again: false } %>
   <% end %>
   <% (s['warnings'] || []).each do |w| %><div class="notice bad"><b>Incomplete trace:</b> <%= h w %></div><% end %>
   <% if present?(s['analysis_note']) %><div class="notice"><%= h s['analysis_note'] %></div><% end %>
@@ -2038,6 +2037,10 @@ __END__
       </table></div></details>
     </div>
     <% end %>
+  <% end %>
+
+  <% if s['status'] == 'done' && findings && can_run && routes_with_code(s).any? %>
+    <%= erb :analyze_form, layout: false, locals: { s: s, todo: todo, again: true } %>
   <% end %>
 
   <% if routes.any? %>
@@ -3019,9 +3022,40 @@ USER:
   <pre><%= h d['context'] %></pre>
 </div>
 
+@@ analyze_form
+<%# The "Run the analysis" card: on a traced scan, or (again: true) on a finished one to run it again. %>
+<% findings = s['findings'] || []; cmp = s['compare']; all = routes_with_code(s).size; cached = all - todo
+   reused = findings.count { |f| f['reused_from'] } %>
+<form class="card cta<%= ' cta-again' if again %>" method="post" action="/scans/<%= h s['_id'] %>/analyze">
+  <div class="text">
+    <% if again %>
+      <h3>Run the analysis again 🔁</h3>
+      <p><%= todo.positive? ? "#{todo} routes have no result yet. " : "Every route has a result. " %><% if cached.positive? %><%= cached %> routes
+         have cached results<%= reused.positive? ? " (#{reused} reused from the previous scan, where their code was identical)" : '' %>:
+         tick the box to review them again, with the model you pick.<% end %></p>
+    <% else %>
+      <h3>Trace complete. Ready for frontier analysis 🧠</h3>
+      <p>Our frontier model reads each route's traced code and scores how likely it is to let one user reach another user's data.
+         <%= todo %> routes to review, usually a minute or two.<% if cached.positive? && findings.any? %> The other <%= cached %> already have results<%=
+         reused.positive? ? " (#{reused} reused from the previous scan, where their code was identical)" : '' %>.<% end %></p>
+    <% end %>
+  </div>
+  <div class="cta-run">
+    <button type="submit"><%= again ? 'Run again' : 'Run the analysis ✨' %></button>
+    <% picked = LLM.menu_key(s['analysis_model'] || ANALYSIS_DEFAULT_MODEL) %>
+    <select class="cta-model" name="model" aria-label="Model to run the analysis on">
+      <% LLM.menu.each do |key, text| %><option value="<%= h key %>"<%= ' selected' if key == picked %>><%= h text %></option><% end %>
+    </select>
+    <% if cached.positive? %>
+    <label class="cta-check"><input type="checkbox" name="rerun_all" value="1"> Rerun all routes, including cached results</label>
+    <% end %>
+  </div>
+</form>
+
 @@ live
 <% s = @scan; fresh = s['partial_findings'] || []
-   rows = (s['findings'] || []).reject { |f| fresh.any? { |x| x['route'] == f['route'] } } + fresh # earlier results, then this run's
+   # earlier results, then this run's; on a rerun of every route the earlier ones don't count until replaced
+   rows = (s['analysis_rerun_all'] ? [] : (s['findings'] || []).reject { |f| fresh.any? { |x| x['route'] == f['route'] } }) + fresh
    total = [s['route_count'].to_i, rows.size].max; done = rows.size
    by_route = rows.to_h { |f| [f['route'], f] }
    flagged = rows.select { |f| %w[likely possible].include?(f['verdict']) }.sort_by { |f| -f['score'].to_i }
