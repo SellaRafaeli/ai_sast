@@ -102,7 +102,8 @@ SCAN_ROUTES.indexes.create_one(scan_id: 1, i: 1)
 MAX_CONTEXT_CHARS = 4_000_000 # per route, well under Mongo's 16 MB document limit
 # Token prices of the newest Anthropic and OpenAI models (pricing.rb): the copy saved in `meta` right away, then a fresh
 # one from the web in the background, and once a day after. The model this server is set to use is always included.
-Pricing.load(DB[:meta], extra_models: LLM.available? ? [[LLM.provider.to_s, LLM.model]] : [])
+Pricing.load(DB[:meta], extra_models: (LLM.available? ? [[LLM.provider.to_s, LLM.model]] : []) +
+                                      LLM::OPTIONS.values.map { |o| ["openai", o[:model]] })
 
 # What one LLM call (a scan_llm_calls document) cost, in dollars; nil when its model has no price.
 def call_cost(c)
@@ -615,7 +616,8 @@ def trace_kept?(id) = !!(SCAN_ROUTES.find(scan_id: id).limit(1).first || TRACES.
 
 # Run analyze_bola.rb on these routes and return its report. Each LLM call is saved to LLM_CALLS as it finishes
 # (even when the run fails or is canceled: those tokens were spent); with live: true, verdicts reach the page as well.
-def run_analyzer(id, traces, work, batch:, live: false)
+# `model` is a key of LLM.menu; without one, the server's own model is used.
+def run_analyzer(id, traces, work, batch:, live: false, model: nil)
   trace_json = File.join(work, "trace.json")
   File.write(trace_json, JSON.generate(traces))
   report = File.join(work, "bola_report")
@@ -630,7 +632,7 @@ def run_analyzer(id, traces, work, batch:, live: false)
       save_partial(id, partial) if live
     end
   end
-  ok, = run(id, { "MONGO_URL" => MONGO_URL },
+  ok, = run(id, { "MONGO_URL" => MONGO_URL }.merge(LLM.menu_env(model)),
             ruby_script("analyze_bola.rb", trace_json, "--out", report, "--batch", batch.to_s,
                         "--jobs", ANALYZE_JOBS.to_s, "--partial", partial, "--calls", calls),
             chdir: work, timeout: ANALYZE_TIMEOUT)
@@ -690,23 +692,26 @@ ensure
 end
 
 # One route, on its own: ask the LLM again and replace that route's result. Can be repeated any number of times.
+# The model is the one chosen next to its Run button, kept on the scan as route_models.<i> (a key of LLM.menu).
 def analyze_route(id, i)
   doc = SCANS.find(_id: id).first or return
   SCANS.update_one({ _id: id }, { "$set" => { "route_jobs.#{i}" => "running", "route_started.#{i}" => Time.now.utc } })
   t = load_traces(id)&.find { |x| x["i"] == i } or raise "this route's code is gone; please scan the repo again"
   work = Dir.mktmpdir("route-")
-  append_log(id, "\n[route] analyzing #{t['route']} on its own\n")
-  r = run_analyzer(id, [t], work, batch: 1)
+  model = LLM.menu_key(doc.dig("route_models", i.to_s))
+  append_log(id, "\n[route] analyzing #{t['route']} on its own with #{LLM.menu_name(model)}\n")
+  r = run_analyzer(id, [t], work, batch: 1, model: model)
   f = r["routes"].first&.slice(*FINDING_KEYS) or raise "the LLM returned no result for this route"
   now = SCANS.find(_id: id).projection(findings: 1).first["findings"] || []
+  # The scan's model is the full analysis's; one route run with another model doesn't change it.
   findings = save_findings(id, now.reject { |x| x["route"] == t["route"] } + [f.merge("analyzed_at" => Time.now.utc)],
-                           "model" => r["model"])
+                           doc["model"] ? {} : { "model" => r["model"] })
   # A scan waiting for its analysis is done once every route has a result.
   if SCANS.find(_id: id, status: "traced").first && routes_to_analyze(doc.merge("findings" => findings)).empty?
     update(id, "status" => "done", "analysis_finished_at" => Time.now.utc)
   end
   u = r["usage"] || {}
-  event(id, "Route analyzed: #{t['route']}", "#{f['verdict']}, score #{f['score'] || '-'} " \
+  event(id, "Route analyzed: #{t['route']} (#{r['model']})", "#{f['verdict']}, score #{f['score'] || '-'} " \
                                              "(#{u['input_tokens'].to_i} input / #{u['output_tokens'].to_i} output tokens).", send_email: false)
 rescue Canceled
   append_log(id, "\n[canceled]\n") rescue nil
@@ -1337,7 +1342,9 @@ post "/scans/:id/routes/:i/run" do
   i = Integer(params[:i], exception: false)
   ok = i && (r = (scan["routes"] || [])[i]) && r["chars"] != 0 && !analysis_off_reason && trace_kept?(scan["_id"])
   if ok && JOBS.size < MAX_QUEUE && scan.dig("route_jobs", i.to_s).nil?
-    SCANS.update_one({ _id: scan["_id"] }, { "$set" => { "route_jobs.#{i}" => "queued" }, "$unset" => { "route_errors.#{i}" => "" } })
+    SCANS.update_one({ _id: scan["_id"] },
+                     { "$set" => { "route_jobs.#{i}" => "queued", "route_models.#{i}" => LLM.menu_key(params[:model]) },
+                       "$unset" => { "route_errors.#{i}" => "" } })
     JOBS << [:route, scan["_id"], i]
   end
   redirect to("/scans/#{scan['_id']}#route-#{i}")
@@ -1740,6 +1747,9 @@ __END__
   .run-btn, .cancel-btn { font: 600 12.5px/1 Inter, sans-serif; border-radius: 8px; padding: 6px 11px; cursor: pointer; white-space: nowrap;
                           border: 1px solid var(--line); background: var(--surface); color: var(--fg); }
   .run-btn:hover:not([disabled]) { border-color: var(--accent); color: var(--accent); } .run-btn[disabled] { opacity: .5; cursor: default; }
+  .model-pick { display: block; width: 215px; margin: 0 0 6px; padding: 5px 8px; font: 500 12.5px/1.2 Inter, sans-serif; border-radius: 8px;
+                border: 1px solid var(--line); background: var(--surface); color: var(--fg); text-overflow: ellipsis; cursor: pointer; }
+  .model-pick[disabled] { opacity: .5; cursor: default; }
   .cancel-btn { color: var(--red); border-color: #fecdd3; background: var(--red-bg); } .cancel-btn:hover { background: var(--red); color: #fff; }
   .cancel-btn.on-hero { background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.4); color: #fff; }
   .cancel-btn.on-hero:hover { background: #fff; color: var(--red); }
@@ -2037,7 +2047,7 @@ __END__
         <td class="nowrap" data-v="<%= f && !job ? f['score'] : '' %>">
           <% if job == 'running' %><% started = (s['route_started'] || {})[i.to_s] %><span class="pending">Asking the LLM…
             <span <% if started %>data-since="<%= started.utc.iso8601 %>"<% end %>><%= duration(started, nil) %></span></span>
-            <br><span class="muted" style="font-size:12px"><%= h LLM.describe %> · often 30–60s · see the log below</span>
+            <br><span class="muted" style="font-size:12px"><%= h LLM.menu_name((s['route_models'] || {})[i.to_s]) %> · can take up to a minute · see the log below</span>
           <% elsif job %><span class="pending">Waiting in the queue…</span>
           <% elsif f %><span class="verdict <%= h f['verdict'] %>" style="margin-left:0"><%= h f['verdict'] %> · <%= h f['score'] || '-' %></span>
             <% if f['reused_from'] %><br><a class="muted reused" href="/scans/<%= h f['reused_from'] %>" title="Identical code: this result comes from the previous scan">reused</a><% end %>
@@ -2046,6 +2056,10 @@ __END__
         </td>
         <td><% if can_run && r['chars'] != 0 %>
           <form class="inline" method="post" action="/scans/<%= h s['_id'] %>/routes/<%= i %>/run">
+            <% picked = LLM.menu_key((s['route_models'] || {})[i.to_s]) %>
+            <select class="model-pick" name="model" data-i="<%= i %>" aria-label="Model to run <%= h r['route'] %> on" <%= 'disabled' if job %>>
+              <% LLM.menu.each do |key, text| %><option value="<%= h key %>"<%= ' selected' if key == picked %>><%= h text %></option><% end %>
+            </select>
             <button class="run-btn" type="submit" <%= 'disabled' if job %>><%= f ? 'Run again' : 'Run' %></button></form>
         <% end %></td>
         <td class="extra" data-v="<%= c && c['seconds'] %>">
@@ -2065,7 +2079,7 @@ __END__
     <p class="muted fine-note">Click a count to see the text. <b>Context</b> is the code the LLM reads for the route, kept from the trace.
       <% if any_llm %>Token counts per route are estimates: the LLM bills each call (up to <%= ANALYZE_BATCH %> routes) as a whole, so each
       route gets its share by length; each call's exact billed tokens show when you open one.<% end %>
-      <% if can_run %><b>Run</b> asks the LLM about that one route again.<% end %></p>
+      <% if can_run %><b>Run</b> asks the model picked above it about that one route. The <b>decision model</b> gives a score only, with no evidence or fix.<% end %></p>
     </details>
   </div>
   <% end %>
@@ -2175,6 +2189,20 @@ __END__
       th.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
     });
     try { var saved = (sessionStorage.getItem(store) || "").split(":"); if (saved[1] && heads[+saved[0]]) sortBy(+saved[0], saved[1]); } catch (e) {}
+  })();
+
+  // Routes table: a model picked but not run yet survives the page's own reloads (sessionStorage, per scan). Running
+  // the route forgets it: from then on the server remembers the model it ran on.
+  (function () {
+    var key = function (p) { return "route-model-<%= h s['_id'] %>-" + p.dataset.i; };
+    document.querySelectorAll("select.model-pick").forEach(function (p) {
+      try {
+        var v = sessionStorage.getItem(key(p));
+        if (v && p.querySelector('option[value="' + v + '"]')) p.value = v;
+      } catch (e) {}
+      p.addEventListener("change", function () { try { sessionStorage.setItem(key(p), p.value); } catch (e) {} });
+      p.form.addEventListener("submit", function () { try { sessionStorage.removeItem(key(p)); } catch (e) {} });
+    });
   })();
 
   // Routes table: a click on a token count opens the text under the row (fetched once), a second click closes it.

@@ -24,7 +24,7 @@ Encoding.default_external = Encoding::UTF_8
 
 def log(step, msg) = puts("[#{step}] #{msg}")
 
-SYSTEM_PROMPT = <<~TXT
+BOLA_DEFINITION = <<~TXT
   You are an application security reviewer specialising in Broken Object Level Authorization
   (BOLA, also called IDOR). You review HTTP routes from a static trace of their code.
 
@@ -44,13 +44,34 @@ SYSTEM_PROMPT = <<~TXT
     the body (e.g. post_id, account_id) without a check.
   - The trace is partial: code may be missing. Lower your confidence when the decisive code is not shown.
   - Routes whose objects are intentionally public, or that take no object identifier, are not BOLAs.
+TXT
 
+SYSTEM_PROMPT = BOLA_DEFINITION + "\n" + <<~TXT
   Score each route 0-100 for how likely it contains a BOLA:
     80-100  user-controlled ID reaches a lookup/mutation with no ownership or policy check in the shown code
     50-79   probably vulnerable, but some relevant code is missing or a check is ambiguous
     20-49   a check exists but looks weak, partial, or easy to bypass (e.g. checks role, not ownership)
     0-19    properly scoped or authorized, or no user-controlled object identifier
 TXT
+
+# What the decision model (LLM_API=decisions) is asked about each route. It answers with probabilities only, so "bola"
+# becomes the score and the rest become the reason; there is no evidence or fix.
+DECISION_QUESTIONS = {
+  "bola"     => "Does this route contain a BOLA/IDOR, as defined in the instructions?",
+  "user_id"  => "Does the request carry an identifier of an object that the caller controls?",
+  "accessed" => "Does the code read, change or delete the object that identifier selects?",
+  "unscoped" => "Is there no ownership, tenant or policy check tying that object to the current user?"
+}.freeze
+
+def decision_result(answers)
+  return nil unless (bola = answers["bola"])
+  score = (bola * 100).round.clamp(0, 100)
+  pct = ->(name) { answers[name] ? "#{(answers[name] * 100).round}%" : "declined" }
+  { "verdict" => score >= 80 ? "likely" : score >= 50 ? "possible" : "unlikely", "score" => score,
+    "reason" => "Decision model: #{pct['bola']} likely to be a BOLA (caller-controlled ID #{pct['user_id']}, object read or " \
+                "changed with it #{pct['accessed']}, no check tying it to the user #{pct['unscoped']}). " \
+                "This model gives probabilities only, without evidence or a fix." }
+end
 
 def route_block(id, text) = "===== ROUTE #{id} =====\n#{text}"
 
@@ -96,6 +117,8 @@ missing = traces.count { |t| t["source_text"].to_s.empty? }
 abort "#{opts[:in]} has no source_text — rerun: ruby route_tracer.rb REPO --with-source" if missing == traces.size && traces.any?
 log(:load, "#{traces.size} routes from #{opts[:in]}#{missing.positive? ? " (#{missing} without source_text, skipped)" : ''}")
 traces = traces.reject { |t| t["source_text"].to_s.empty? }
+LLM.load_dotenv
+opts[:batch] = 1 if LLM.decisions? # a decision is about one input: one route per call
 
 # ── 2. BATCH ── items are [id, trace, text]; a single huge route is truncated to fit
 batches, cur, size = [], [], 0
@@ -117,7 +140,6 @@ if opts[:dry]
   exit
 end
 
-LLM.load_dotenv
 abort "[llm] #{LLM.describe}" unless LLM.available?
 log(:llm, LLM.describe)
 
@@ -125,16 +147,22 @@ log(:llm, LLM.describe)
 # Returns [per-route results, the call record]. The provider reports tokens per call, not per route, so each
 # route's share is estimated: its characters times the call's billed input tokens per character.
 def analyze(items, index, total)
-  prompt = batch_prompt(items)
+  prompt = LLM.decisions? ? route_block(items[0][0], items[0][2]) : batch_prompt(items)
   max_tokens = 400 * items.size + 1000
   log_request(items, prompt, index, total, max_tokens)
   answer, text, usage, attempts = nil, "", Hash.new(0), 0
   2.times do |attempt|
     attempts += 1
-    res = LLM.chat(prompt, system: SYSTEM_PROMPT, max_tokens: max_tokens)
+    res = LLM.decisions? ? LLM.decide(prompt, DECISION_QUESTIONS, system: BOLA_DEFINITION) :
+                           LLM.chat(prompt, system: SYSTEM_PROMPT, max_tokens: max_tokens)
     %i[input_tokens output_tokens cache_read_tokens cache_write_tokens reasoning_tokens].each { |k| usage[k] += res[k].to_i }
     text = res[:text]
-    answer = Array(LLM.extract_json(text))
+    answer = if LLM.decisions?
+               r = decision_result(res[:answers]) or raise LLM::Error, "the decision model declined to answer"
+               [{ "id" => items[0][0] }.merge(r)]
+             else
+               Array(LLM.extract_json(text))
+             end
     break
   rescue LLM::Error => e
     raise if attempt == 1 || e.message.start_with?("HTTP 4") && !e.message.start_with?("HTTP 429")
@@ -159,15 +187,23 @@ rescue LLM::Error => e
   end, call]
 end
 
+# The instructions sent ahead of the prompt, as one text (for the decision model: the definition and its questions).
+def system_text
+  return SYSTEM_PROMPT unless LLM.decisions?
+  BOLA_DEFINITION + "\nQuestions (answered with probabilities):\n" + DECISION_QUESTIONS.map { |k, q| "- #{k}: #{q}" }.join("\n")
+end
+
 # Each route's part of the call: the block of the prompt that holds its code, and its object in the answer.
 # Without billed tokens (the call failed) a rough 4 characters per token is used.
 def call_routes(items, prompt, usage, by_id)
-  per_char = usage[:input_tokens].positive? ? usage[:input_tokens].to_f / (SYSTEM_PROMPT.size + prompt.size) : 0.25
+  per_char = usage[:input_tokens].positive? ? usage[:input_tokens].to_f / (system_text.size + prompt.size) : 0.25
   items.map do |id, t, rtext|
     context = route_block(id, rtext)
     response = by_id[id] ? JSON.pretty_generate(by_id[id]) : ""
+    # a decision's answer isn't text: its tokens are the ones the API reported (usually 0)
+    resp_tokens = LLM.decisions? ? usage[:output_tokens] : (response.size * per_char).round
     { "id" => id, "route" => t["route"], "context" => context, "response" => response,
-      "context_tokens" => (context.size * per_char).round, "response_tokens" => (response.size * per_char).round }
+      "context_tokens" => (context.size * per_char).round, "response_tokens" => resp_tokens }
   end
 end
 
@@ -175,10 +211,10 @@ end
 # and the start of the prompt itself. Token counts here are a rough guess (about 4 characters per token); the
 # provider's exact counts are logged when the answer comes back.
 def log_request(items, prompt, index, total, max_tokens)
-  chars = SYSTEM_PROMPT.size + prompt.size
+  chars = system_text.size + prompt.size
   lines = ["[send] call #{index + 1}/#{total} to #{LLM.describe}: #{items.size} route#{items.size == 1 ? '' : 's'}, " \
-           "#{chars} chars (system prompt #{SYSTEM_PROMPT.size} + prompt #{prompt.size}), about #{chars / 4} prompt tokens, " \
-           "answer capped at #{max_tokens} tokens"]
+           "#{chars} chars (system prompt #{system_text.size} + prompt #{prompt.size}), about #{chars / 4} prompt tokens, " \
+           "#{LLM.decisions? ? "#{DECISION_QUESTIONS.size} yes/no questions, no text answer" : "answer capped at #{max_tokens} tokens"}"]
   items.each { |id, t, text| lines << "[send]   #{id} #{t['route']} (#{text.size} chars of code)" }
   preview = prompt[0, PREVIEW_CHARS]
   lines << "[send]   prompt starts:"
@@ -193,7 +229,7 @@ def call_record(index, total, prompt, text, usage, attempts, call_routes)
     "input_tokens" => usage[:input_tokens], "output_tokens" => usage[:output_tokens],
     "cache_read_tokens" => usage[:cache_read_tokens], "cache_write_tokens" => usage[:cache_write_tokens],
     "reasoning_tokens" => usage[:reasoning_tokens].positive? ? usage[:reasoning_tokens] : nil,
-    "system" => SYSTEM_PROMPT, "prompt" => prompt, "response" => text, "routes" => call_routes }
+    "system" => system_text, "prompt" => prompt, "response" => text, "routes" => call_routes }
 end
 
 # What each route's result carries about its LLM call: counts only (the texts are in the --calls file).

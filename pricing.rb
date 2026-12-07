@@ -79,7 +79,11 @@ module Pricing
   def split(described) = described.to_s.split(" / ", 2).map(&:strip)
 
   # The price of a model, also trying its id without a date suffix (claude-sonnet-4-5-20250929 -> claude-sonnet-4-5).
+  # "gpt-6-luna (decisions)" is that model through OpenAI's Decisions API, which doesn't charge for output.
   def find(provider, model)
+    if model.to_s.end_with?(" (decisions)")
+      return find(provider, model.delete_suffix(" (decisions)"))&.merge("output" => 0.0)
+    end
     list = table&.dig("models", provider.to_s) or return nil
     list[model.to_s] || list[model.to_s.sub(/-\d{8}\z/, "")] || list[model.to_s.sub(/-\d{4}-\d{2}-\d{2}\z/, "")]
   end
