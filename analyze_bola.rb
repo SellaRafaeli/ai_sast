@@ -97,7 +97,7 @@ end
 
 # ── 1. LOAD ──
 opts = { in: "trace.json", out: "bola_report", batch: 10, jobs: 3, max_chars: 150_000, limit: nil, dry: false, partial: nil,
-         calls: nil }
+         calls: nil, started: nil }
 OptionParser.new do |o|
   o.banner = "usage: ruby analyze_bola.rb [trace.json] [options]"
   o.on("--out NAME", "report base name (default bola_report -> .json and .md)") { |v| opts[:out] = v.sub(/\.(json|md)\z/, "") }
@@ -108,8 +108,11 @@ OptionParser.new do |o|
   o.on("--dry-run", "build the batches and print the first prompt; no LLM calls") { opts[:dry] = true }
   o.on("--partial FILE", "append each batch's results to FILE as JSON lines as soon as the batch finishes") { |v| opts[:partial] = v }
   o.on("--calls FILE", "append each LLM call (prompt, answer, tokens) to FILE as one JSON line") { |v| opts[:calls] = v }
+  o.on("--started FILE", "append a JSON line for each route as its LLM call is sent: {route, at}") { |v| opts[:started] = v }
 end.parse!
 opts[:in] = ARGV[0] if ARGV[0]
+STARTED_FILE = opts[:started]
+STARTED_LOCK = Mutex.new
 
 traces = JSON.parse(File.read(opts[:in]))
 traces = traces.first(opts[:limit]) if opts[:limit]
@@ -150,6 +153,7 @@ def analyze(items, index, total)
   prompt = LLM.decisions? ? route_block(items[0][0], items[0][2]) : batch_prompt(items)
   max_tokens = 400 * items.size + 1000
   log_request(items, prompt, index, total, max_tokens)
+  log_started(items)
   answer, text, usage, attempts = nil, "", Hash.new(0), 0
   2.times do |attempt|
     attempts += 1
@@ -204,6 +208,15 @@ def call_routes(items, prompt, usage, by_id)
     resp_tokens = LLM.decisions? ? usage[:output_tokens] : (response.size * per_char).round
     { "id" => id, "route" => t["route"], "context" => context, "response" => response,
       "context_tokens" => (context.size * per_char).round, "response_tokens" => resp_tokens }
+  end
+end
+
+# Record that these routes' call is being sent (the web page shows how long each has been under review).
+def log_started(items)
+  return unless STARTED_FILE
+  at = Time.now.utc.iso8601
+  STARTED_LOCK.synchronize do
+    File.open(STARTED_FILE, "a") { |f| items.each { |_, t, _| f.puts(JSON.generate("route" => t["route"], "at" => at)) } }
   end
 end
 

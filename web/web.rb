@@ -538,6 +538,17 @@ rescue => e
   warn "[partial] #{e.class}: #{e.message}"
 end
 
+# Copy when each route's LLM call was sent (one JSON line per route) into the scan's `reviewing` list, if there are
+# new ones: [{ "route" =>, "at" => }]. The live panel shows how long each route still waiting for its result has taken.
+def save_started(id, file)
+  return unless File.file?(file)
+  rows = File.readlines(file, chomp: true).filter_map { |l| JSON.parse(l) rescue nil }
+  return if rows.size == SCANS.find(_id: id).projection(reviewing: 1).first&.dig("reviewing").to_a.size
+  update(id, "reviewing" => rows.map { |r| { "route" => r["route"], "at" => (Time.parse(r["at"]) rescue Time.now.utc) } })
+rescue => e
+  warn "[started] #{e.class}: #{e.message}"
+end
+
 # Copy the LLM calls written so far (one JSON line each) into LLM_CALLS, from line `saved` on; returns the new count.
 # A half-written last line is left for the next pass. Upserts by run and call number, so copying a call twice is harmless.
 def save_calls(id, run_tag, file, saved)
@@ -623,18 +634,21 @@ def run_analyzer(id, traces, work, batch:, live: false, model: nil)
   report = File.join(work, "bola_report")
   partial = File.join(work, "partial.jsonl")
   calls = File.join(work, "calls.jsonl")
+  started = File.join(work, "started.jsonl")
   tag = SecureRandom.hex(4)
   saved = 0
   watcher = Thread.new do
     loop do
       sleep 2
       saved = save_calls(id, tag, calls, saved) # before the verdicts, so a route shown as done has its texts
-      save_partial(id, partial) if live
+      next unless live
+      save_started(id, started)
+      save_partial(id, partial)
     end
   end
   ok, = run(id, { "MONGO_URL" => MONGO_URL }.merge(LLM.menu_env(model)),
             ruby_script("analyze_bola.rb", trace_json, "--out", report, "--batch", batch.to_s,
-                        "--jobs", ANALYZE_JOBS.to_s, "--partial", partial, "--calls", calls),
+                        "--jobs", ANALYZE_JOBS.to_s, "--partial", partial, "--calls", calls, "--started", started),
             chdir: work, timeout: ANALYZE_TIMEOUT)
   raise "the analysis failed (see the log)" unless ok && File.file?("#{report}.json")
   JSON.parse(File.read("#{report}.json"))
@@ -650,11 +664,13 @@ def routes_to_analyze(scan)
 end
 
 # 3. ANALYZE: the LLM scores every route that has no result yet, from the contexts kept in `scan_routes`.
+# The model is the one picked under the "Run the analysis" button, kept on the scan as analysis_model (a key of LLM.menu).
 def analyze(id)
   doc = SCANS.find(_id: id).first or return
   work = Dir.mktmpdir("analyze-")
-  update(id, "status" => "analyzing", "model" => LLM.describe, "analysis_started_at" => Time.now.utc, "analysis_finished_at" => nil,
-             "analysis_error" => nil, "partial_findings" => [], "partial_count" => 0)
+  model = LLM.menu_key(doc["analysis_model"])
+  update(id, "status" => "analyzing", "model" => LLM.menu_describe(model), "analysis_started_at" => Time.now.utc,
+             "analysis_finished_at" => nil, "analysis_error" => nil, "partial_findings" => [], "partial_count" => 0, "reviewing" => [])
   traces = load_traces(id) or raise "the saved trace is gone; please scan the repo again"
   todo_routes = routes_to_analyze(doc).map { |r| r["route"] }
   todo = traces.select { |t| todo_routes.include?(t["route"]) }
@@ -662,11 +678,14 @@ def analyze(id)
   event(id, "Analysis started", "#{todo.size} routes to review#{kept.any? ? "; #{kept.size} already have results" : ''}.", send_email: false)
   # analyze_bola.rb appends each batch's verdicts to a file as soon as the batch finishes; run_analyzer copies them
   # into the scan every 2 seconds so the page can show results while the rest are still being reviewed.
-  r = todo.empty? ? { "routes" => [], "usage" => {}, "model" => LLM.describe } : run_analyzer(id, todo, work, batch: ANALYZE_BATCH, live: true)
+  append_log(id, "\n[analysis] #{todo.size} routes with #{LLM.menu_name(model)}\n")
+  r = todo.empty? ? { "routes" => [], "usage" => {}, "model" => LLM.menu_describe(model) } :
+                    run_analyzer(id, todo, work, batch: ANALYZE_BATCH, live: true, model: model)
   fresh = r["routes"].map { |f| f.slice(*FINDING_KEYS).merge("analyzed_at" => Time.now.utc) }
   now = SCANS.find(_id: id).projection(findings: 1).first["findings"] || []
   findings = save_findings(id, now.reject { |f| fresh.any? { |x| x["route"] == f["route"] } } + fresh,
-                           "status" => "done", "model" => r["model"], "analysis_finished_at" => Time.now.utc, "partial_findings" => nil)
+                           "status" => "done", "model" => r["model"], "analysis_finished_at" => Time.now.utc, "partial_findings" => nil,
+                           "reviewing" => nil)
   verdicts = findings.map { |f| f["verdict"] }.tally
   top = findings.select { |f| %w[likely possible].include?(f["verdict"]) }.first(10)
                 .map { |f| "  #{f['score']}  #{f['verdict'].ljust(8)} #{f['route']}" }
@@ -678,13 +697,13 @@ def analyze(id)
         "#{top.any? ? "\n\nTop flagged routes:\n#{top.join("\n")}" : ''}")
 rescue Canceled
   append_log(id, "\n[canceled]\n") rescue nil
-  update(id, "status" => trace_kept?(id) ? "traced" : "failed", "partial_findings" => nil,
+  update(id, "status" => trace_kept?(id) ? "traced" : "failed", "partial_findings" => nil, "reviewing" => nil,
              "analysis_error" => "The analysis was canceled.")
 rescue => e
   append_log(id, "\n[error] #{e.message}\n") rescue nil
   # The trace is still saved (unless it's gone), so the visitor can click again.
   update(id, "status" => (trace_kept?(id) ? "traced" : "failed"), "analysis_error" => e.message, "error" => e.message,
-             "partial_findings" => nil)
+             "partial_findings" => nil, "reviewing" => nil)
   event(id, "Analysis failed", e.message)
 ensure
   FileUtils.rm_rf(work) if work
@@ -1325,11 +1344,12 @@ post "/scans/:id/analyze" do
   if scan["status"] == "traced" && !analysis_off_reason && JOBS.size < MAX_QUEUE
     # Only one click wins: the update matches only while the scan is still "traced".
     res = SCANS.update_one({ _id: scan["_id"], status: "traced" },
-                           { "$set" => { status: "analysis_queued", analysis_requested_by: current_user } })
+                           { "$set" => { status: "analysis_queued", analysis_requested_by: current_user,
+                                         analysis_model: LLM.menu_key(params[:model]) } })
     if res.modified_count == 1
       todo = routes_to_analyze(scan).size
-      event(scan["_id"], "Analysis requested", "#{who} asked for the analysis: about #{llm_calls(todo)} LLM calls for " \
-                                               "#{todo} routes.", by: current_user)
+      event(scan["_id"], "Analysis requested", "#{who} asked for the analysis with #{LLM.menu_name(params[:model])}: " \
+                                               "about #{llm_calls(todo)} LLM calls for #{todo} routes.", by: current_user)
       JOBS << [:analyze, scan["_id"]]
     end
   end
@@ -1788,6 +1808,11 @@ __END__
   .cta button { padding: 14px 24px; font: inherit; font-size: 16px; font-weight: 800; border: 0; border-radius: 12px; cursor: pointer;
                 background: #fff; color: #6d28d9; box-shadow: 0 6px 20px rgba(0,0,0,.18); transition: transform .15s; }
   .cta button:hover { transform: translateY(-2px) scale(1.02); }
+  .cta-run { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+  .cta-model { padding: 7px 10px; font: 600 13px/1.2 Inter, sans-serif; border-radius: 10px; cursor: pointer; color: #fff;
+               border: 1px solid rgba(255,255,255,.45); background: rgba(25,23,43,.28); }
+  .cta-model option { color: #19172b; background: #fff; }
+  .live-routes .since { color: var(--muted); font-size: 12px; font-weight: 500; }
 
   /* event timeline */
   .timeline { list-style: none; margin: 0; padding: 0; }
@@ -1930,7 +1955,8 @@ __END__
         <%= { "queued" => (@ahead.positive? ? "#{@ahead} scan(s) ahead of this one." : "Starting…"),
               "cloning" => "Cloning the repo…", "tracing" => "Tracing routes through filters and handlers…",
               "analysis_queued" => "The analysis starts when the scans ahead of it finish…",
-              "analyzing" => (progress ? "Asking the LLM: batch #{progress[0]} of #{progress[1]} done…" : "Asking the LLM about each route…") }[s['status']] ||
+              "analyzing" => (progress ? "Asking #{LLM.menu_name(s['analysis_model'])}: batch #{progress[0]} of #{progress[1]} done…" :
+                                         "Asking #{LLM.menu_name(s['analysis_model'])} about each route…") }[s['status']] ||
             "#{act ? act[1] : 'Working'}…" %>
         <span style="opacity:.75"><%= @live ? "Results appear below as each batch is reviewed." :
                                       ACTIVE.include?(s['status']) ? "This page refreshes every 3 seconds." : "Results show here as soon as it's done." %></span>
@@ -1973,7 +1999,13 @@ __END__
            kept = routes.size - todo %><% if kept.positive? && findings %> The other <%= findings.size %> already have results<%=
            cmp && cmp['reused'].to_i.positive? ? " (#{cmp['reused']} reused from the previous scan, where their code was identical)" : '' %>.<% end %></p>
       </div>
-      <button type="submit">Run the analysis ✨</button>
+      <div class="cta-run">
+        <button type="submit">Run the analysis ✨</button>
+        <% picked = LLM.menu_key(s['analysis_model']) %>
+        <select class="cta-model" name="model" aria-label="Model to run the analysis on">
+          <% LLM.menu.each do |key, text| %><option value="<%= h key %>"<%= ' selected' if key == picked %>><%= h text %></option><% end %>
+        </select>
+      </div>
     </form>
   <% end %>
   <% (s['warnings'] || []).each do |w| %><div class="notice bad"><b>Incomplete trace:</b> <%= h w %></div><% end %>
@@ -2105,6 +2137,13 @@ __END__
   // whole page once the analysis is over (to show the final, ranked results).
   (function () {
     var url = "/scans/<%= h s['_id'] %>/live";
+    function tick() { // how long each route under review has been waiting for its answer
+      document.querySelectorAll("#live [data-since]").forEach(function (e) {
+        var s = Math.max(0, Math.round((Date.now() - Date.parse(e.getAttribute("data-since"))) / 1000));
+        e.textContent = s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60) + "s";
+      });
+    }
+    setInterval(tick, 1000);
     setInterval(function () {
       fetch(url, { cache: "no-store", credentials: "same-origin" }).then(function (r) {
         var st = r.headers.get("X-Scan-Status");
@@ -2117,6 +2156,7 @@ __END__
         box.querySelectorAll("[data-k]").forEach(function (e) { seen[e.getAttribute("data-k")] = 1; });
         box.innerHTML = html;
         box.querySelectorAll("[data-k]").forEach(function (e) { if (!seen[e.getAttribute("data-k")]) e.classList.add("fresh"); });
+        tick();
       }).catch(function () {});
     }, 3000);
   })();
@@ -2984,11 +3024,13 @@ USER:
    rows = (s['findings'] || []).reject { |f| fresh.any? { |x| x['route'] == f['route'] } } + fresh # earlier results, then this run's
    total = [s['route_count'].to_i, rows.size].max; done = rows.size
    by_route = rows.to_h { |f| [f['route'], f] }
-   flagged = rows.select { |f| %w[likely possible].include?(f['verdict']) }.sort_by { |f| -f['score'].to_i } %>
+   flagged = rows.select { |f| %w[likely possible].include?(f['verdict']) }.sort_by { |f| -f['score'].to_i }
+   model = LLM.menu_name(s['analysis_model'])
+   sent = (s['reviewing'] || []).to_h { |x| [x['route'], x['at']] } %>
 <div class="card live-head">
   <div class="live-top">
     <span class="live-dot" aria-hidden="true"></span><b>Live results</b>
-    <span class="muted"><%= done %> of <%= total %> routes reviewed<% if flagged.any? %> · <span class="flag-count"><%= flagged.size %> flagged so far</span><% end %></span>
+    <span class="muted"><%= done %> of <%= total %> routes reviewed by <b><%= h model %></b><% if flagged.any? %> · <span class="flag-count"><%= flagged.size %> flagged so far</span><% end %></span>
   </div>
   <div class="live-bar"><span style="width:<%= total.positive? ? (100.0 * done / total).round : 0 %>%"></span></div>
 </div>
@@ -3004,12 +3046,15 @@ USER:
     <% all = s['routes'] || []
        ordered = all.select { |r| by_route[r['route']] }.sort_by { |r| -by_route[r['route']]['score'].to_i } +
                  all.reject { |r| by_route[r['route']] } # reviewed first, highest score on top; then the rest %>
-    <% ordered.each do |r| f = by_route[r['route']] %>
-    <tr data-k="row|<%= h r['route'] %>|<%= f ? h(f['verdict']) : 'pending' %>">
+    <% ordered.each do |r| f = by_route[r['route']]; at = !f && sent[r['route']] %>
+    <tr data-k="row|<%= h r['route'] %>|<%= f ? h(f['verdict']) : at ? 'reviewing' : 'pending' %>">
       <td class="mono"><%= h r['route'] %></td>
       <td class="muted"><%= h r['handler'] %></td>
       <td class="nowrap"><% if f %><span class="verdict <%= h f['verdict'] %>"><%= h f['verdict'] %> · <%= h f['score'] %></span>
-          <% else %><span class="pending">Reviewing…</span><% end %></td>
+          <% elsif r['chars'] == 0 %><span class="muted">no code to review</span>
+          <% elsif at %><span class="pending">Reviewing · <span data-since="<%= at.utc.iso8601 %>"><%= duration(at, nil) %></span></span>
+            <br><span class="since"><%= h model %></span>
+          <% else %><span class="pending">Waiting</span><br><span class="since">for <%= h model %></span><% end %></td>
     </tr>
     <% end %>
   </table></div>

@@ -43,6 +43,12 @@ module LLM
   def menu_key(key) = menu.any? { |k, _| k == key } ? key : DEFAULT_OPTION
   def menu_name(key) = menu.to_h.fetch(menu_key(key), describe)
 
+  # What LLM.describe says when the script runs with this option: "openai / gpt-6.2-sol".
+  def menu_describe(key)
+    o = OPTIONS[menu_key(key)] or return describe
+    "openai / #{o[:model]}#{' (decisions)' if o[:decisions]}"
+  end
+
   # Environment that makes a script use this option instead of the server's model ({} for the default).
   def menu_env(key)
     o = OPTIONS[menu_key(key)] or return {}
