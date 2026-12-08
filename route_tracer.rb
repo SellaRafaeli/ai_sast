@@ -12,12 +12,14 @@
 #   1. INDEX   parse every .rb (Prism), .py (python3 ast) and .js/.ts (node + typescript)
 #              file into defs = {id, name, owner(class), file, lines, calls[]} -> Mongo `defs`
 #   2. ROUTES  find routes: Rails routes.rb, Sinatra, Flask/FastAPI, Django urls.py,
-#              Express/Koa/Fastify (app.get(...)), NestJS (@Controller/@Get) -> Mongo `routes`
+#              Express/Koa/Fastify (app.get(...)), NestJS (@Controller/@Get),
+#              Remix / React Router file routes (app/routes/*: loader = GET, action = POST) -> Mongo `routes`
 #   3. TRACE   BFS from each handler: look up each call name in the index,
 #              resolve it with simple heuristics (+ LLM with --llm-resolve), recurse.
 #   4. TRIM    keep only routes that take input (path params, a body, query args,
 #              or the handler's own code reading request params; not shared auth filters)  -> Mongo `traces`
 #   5. OUTPUT  trace.json (full) + trace.txt (indented, human-readable)
+#              + trace.routes.tsv: every route found, kept or dropped and why (to compare route counts)
 #
 # Node/TS: needs `node` and the `typescript` package (npm i -g typescript).
 # Mongo: set MONGO_URL (default mongodb://127.0.0.1:27017/route_tracer).
@@ -32,12 +34,10 @@ Encoding.default_external = Encoding::UTF_8 # source files are UTF-8 even under 
 require "optparse"
 require "set"
 require_relative "llm"
+require_relative "source_files"
 
 MAX_FANOUT = 3 # follow at most this many same-named candidates for one call
 MAX_SOURCE_LINES = 300 # --with-source: cap per method
-SKIP_DIRS  = %w[.git node_modules vendor venv .venv env tmp log spec test tests __tests__
-                __pycache__ site-packages dist build coverage .next
-                frontend client public static assets].freeze # browser code isn't server routes
 # Constant receivers that are language/stdlib classes, not data access (JSON.parse, Math.max, Time.now...)
 STDLIB     = %w[JSON Math Object Promise Array Date Number String Boolean Error Buffer Reflect Symbol
                 Map Set URL Intl Rails File Dir Time Integer Float Hash Struct Kernel Base64 SecureRandom
@@ -50,9 +50,13 @@ NOISY      = %w[each map select reject find_each to_s to_h to_a to_i to_json ins
                 present? blank? nil? empty? include? key? merge append items keys
                 values format].to_set.freeze
 JS_EXT     = /\.(js|jsx|mjs|cjs|ts|tsx)\z/
+TEST_FILE  = /\.(test|spec|e2e)\.[cm]?[jt]sx?\z/ # foo.test.ts next to the code it tests: not served
+# Remix / React Router packages whose app/routes/ folder is file-based routing
+REMIX_DEP  = %r{"@remix-run/(node|react|dev|server-runtime|express|cloudflare|deno)"|"@react-router/fs-routes"}
 # Code that reads request input (Ruby, Python, Node). Used by the TRIM step.
 INPUT_CODE = /\bparams\b|\brequest\.(args|form|json|get_json|values|GET|POST|data|body|query_params|FILES)\b|
-              \b(req|request|ctx)\.(params|query|body)\b|ctx\.request\.body|@(Param|Body|Query)\(/x
+              \b(req|request|ctx)\.(params|query|body)\b|ctx\.request\.body|@(Param|Body|Query)\(|
+              \brequest\.(formData|json|text)\(|\bsearchParams\b/x # Remix: form/JSON body, ?query
 
 def log(step, msg) = puts("[#{step}] #{msg}")
 
@@ -75,6 +79,7 @@ class MongoStore
     @db = Mongo::Client.new(ENV.fetch("MONGO_URL", "mongodb://127.0.0.1:27017/route_tracer")).database
     %i[defs routes traces].each { |c| @db[c].delete_many(repo: repo) } # fresh run per repo
     @db[:defs].indexes.create_one(repo: 1, name: 1)
+    @db[:defs].indexes.create_one(repo: 1, id: 1)
     @cache = {}
     log(:store, "using Mongo #{@db.name}")
   end
@@ -88,7 +93,12 @@ class MongoStore
     @cache[name] ||= @db[:defs].find(repo: @repo, name: name).sort(id: 1).map { |d| clean(d) }
   end
 
-  def def_by_id(id) = (d = @db[:defs].find(repo: @repo, id: id).first) && clean(d)
+  # cached: --with-source looks up every reached method of every route (~100k lookups on a big repo)
+  def def_by_id(id)
+    @by_id ||= {}
+    return @by_id[id] if @by_id.key?(id)
+    @by_id[id] = (d = @db[:defs].find(repo: @repo, id: id).first) && clean(d)
+  end
 
   private def clean(doc) = doc.to_h.reject { |k, _| %w[_id repo].include?(k) }
 end
@@ -502,10 +512,12 @@ JS_INDEXER = <<~'JS'
   const mounts = [];      // { file, prefix, spec } (require('./x') inline) or { file, prefix, name }
   const requires = {};    // file -> { localName: resolved file }
   let relSet = new Set();
+  let remixDirs = [];     // Remix route folders, e.g. 'apps/webapp/app/routes/'
 
   let input = '';
   process.stdin.on('data', d => input += d).on('end', () => {
-    const files = JSON.parse(input);
+    const { files, remix_dirs } = JSON.parse(input);
+    remixDirs = remix_dirs || [];
     relSet = new Set(files.map(f => f[1]));
     for (const [path, rel] of files) indexFile(path, rel);
     applyMountPrefixes();
@@ -567,9 +579,11 @@ JS_INDEXER = <<~'JS'
     const decArgs = d => ts.isCallExpression(d.expression) ? [...d.expression.arguments] : [];
     const isConst = s => /^[A-Z]/.test(s || '');
 
+    const defIds = new Map(); // declaration node -> its def id (for Remix loader/action exports)
     function addDef(name, owner, node, body) {
       const id = `${rel}:${line(node)}:${name}`;
       res.defs.push({ id, name, owner, file: rel, start: line(node), end: endLine(node), calls: body ? callsIn(body) : [] });
+      defIds.set(node, id);
       return id;
     }
     function recvOf(e) {
@@ -723,6 +737,9 @@ JS_INDEXER = <<~'JS'
       if (ts.isFunctionDeclaration(n) && n.name && n.body) addDef(n.name.text, owner, n, n.body);
       else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && isFn(n.initializer))
         addDef(n.name.text, owner, n, n.initializer.body);                       // const show = async (req, res) => {}
+      else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isCallExpression(n.initializer)
+               && n.initializer.arguments.some(isFn) && n.parent.parent.parent === sf)   // top-level only
+        addDef(n.name.text, owner, n, n.initializer);  // const show = asyncHandler(async (req, res) => {}) / dashboardAction({...}, fn)
       else if (ts.isPropertyAssignment(n) && isFn(n.initializer))
         addDef(n.name.getText(sf), owner, n, n.initializer.body);                // module.exports = { show: function () {} }
       else if (ts.isMethodDeclaration(n) && ts.isObjectLiteralExpression(n.parent) && n.body)
@@ -734,10 +751,99 @@ JS_INDEXER = <<~'JS'
       ts.forEachChild(n, c => visit(c, owner));
     }
     visit(sf, null);
+    const routeId = remixRouteId(rel);
+    if (routeId !== null) remixExports(routeId);
+
+    // Remix route module: `export async function loader` (GET) / `export const action = builder(opts, fn)` (POST;
+    // an action serves every non-GET method). A builder call (createLoaderApiRoute({...}, handler), withAdminApi(fn))
+    // becomes one def spanning the whole call, so its auth/findResource options and the handler are all traced.
+    function remixExports(routeId) {
+      const locals = {};
+      for (const st of sf.statements) {
+        if (ts.isFunctionDeclaration(st) && st.name) locals[st.name.text] = st;
+        else if (ts.isVariableStatement(st))
+          for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) locals[d.name.text] = d;
+      }
+      const exported = st => ((ts.getModifiers ? ts.getModifiers(st) : st.modifiers) || [])
+        .some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+      const unwrap = e => { while (e && (ts.isAsExpression(e) || ts.isParenthesizedExpression(e) || (ts.isSatisfiesExpression && ts.isSatisfiesExpression(e)))) e = e.expression; return e; };
+      const fromDecl = (name, decl, seen = new Set()) => {
+        if (seen.has(decl)) return null;
+        seen.add(decl);
+        if (defIds.has(decl)) return { def_id: defIds.get(decl) };          // function loader() {} / const loader = async () => {}
+        const e = unwrap(decl.initializer);
+        if (!e) return null;
+        if (ts.isCallExpression(e)) return { def_id: addDef(name, null, decl, e) };   // builder(opts, handler)
+        if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {     // route.loader, const route = builder(...)
+          const v = locals[e.expression.text];
+          if (v && ts.isVariableDeclaration(v) && v.initializer) return { def_id: addDef(name, null, v, v.initializer) };
+        }
+        if (ts.isIdentifier(e) && locals[e.text]) return fromDecl(name, locals[e.text], seen);  // const loader = myLoader
+        return ref(e, name);                                                  // an imported function
+      };
+      const found = {};
+      const want = n => n === 'loader' || n === 'action';
+      for (const st of sf.statements) {
+        if (ts.isFunctionDeclaration(st) && st.name && want(st.name.text) && exported(st)) found[st.name.text] = fromDecl(st.name.text, st);
+        else if (ts.isVariableStatement(st) && exported(st)) {
+          for (const d of st.declarationList.declarations)
+            if (ts.isIdentifier(d.name) && want(d.name.text)) found[d.name.text] = fromDecl(d.name.text, d);
+        } else if (ts.isExportDeclaration(st) && st.exportClause && ts.isNamedExports(st.exportClause)) {
+          for (const el of st.exportClause.elements) {                       // export { action, loader } [from '...']
+            const exp = el.name.text, local = (el.propertyName || el.name).text;
+            if (!want(exp)) continue;
+            const spec = st.moduleSpecifier && str(st.moduleSpecifier);
+            if (spec) found[exp] = { name: local, module: resolveModule(rel, spec) || undefined };
+            else if (locals[local]) found[exp] = fromDecl(exp, locals[local]);
+            else found[exp] = { name: local, module: (requires[rel] || {})[local] };
+          }
+        }
+      }
+      const path = remixPath(routeId);
+      for (const exp of ['loader', 'action']) {
+        const h = found[exp];
+        if (!h) continue;
+        res.routes.push({ verb: exp === 'loader' ? 'GET' : 'POST', path, framework: 'remix', file: rel, remix_export: exp, middleware: [],
+                          ...(h.def_id ? { handler_id: h.def_id } : { handler_name: h.name, handler_recv: h.recv, handler_module: h.module }) });
+      }
+    }
+  }
+
+  // 'apps/webapp/app/routes/api.v1.runs.$runParam.ts' -> 'api.v1.runs.$runParam' (flat routes: a file in the
+  // routes folder, or a folder with route.tsx / index.tsx in it). Other files in such folders aren't routes.
+  function remixRouteId(rel) {
+    for (const d of remixDirs) {
+      if (!rel.startsWith(d)) continue;
+      const parts = rel.slice(d.length).split('/');
+      if (parts.length === 1) return parts[0].replace(/\.[cm]?[jt]sx?$/, '');
+      if (parts.length === 2 && /^(route|index)\.[cm]?[jt]sx?$/.test(parts[1])) return parts[0];
+    }
+    return null;
+  }
+
+  // Remix v2 flat-route file name -> URL path:  '.' = '/',  $x = :x,  lone $ = *,  _index = the parent's path,
+  // _layout. = pathless (no segment),  users_. = not nested (still /users),  (x) = optional,  [.] = a literal '.'
+  function remixPath(id) {
+    const segs = []; let cur = '', esc = false;
+    for (const ch of id) {
+      if (ch === '[') esc = true; else if (ch === ']') esc = false;
+      if (ch === '.' && !esc) { segs.push(cur); cur = ''; } else cur += ch;
+    }
+    segs.push(cur);
+    const out = [];
+    for (let s of segs) {
+      if (s === '_index' || s === '' || s.startsWith('_')) continue;
+      if (!s.endsWith(']')) s = s.replace(/_$/, '');
+      let optional = false;
+      if (/^\(.*\)$/.test(s)) { optional = true; s = s.slice(1, -1); }
+      s = s === '$' ? '*' : s.replace(/^\$/, ':');
+      out.push(s.replace(/\[([^\]]*)\]/g, '$1') + (optional ? '?' : ''));
+    }
+    return '/' + out.join('/');
   }
 JS
 
-def index_js(files)
+def index_js(files, remix_dirs = [])
   empty = { "defs" => [], "classes" => {}, "routes" => [], "filters" => [] }
   return empty if files.empty?
   # Find the `typescript` package: next to this script (pinned to 5.x by package.json), then NODE_PATH, then global.
@@ -745,7 +851,7 @@ def index_js(files)
   paths = [File.join(__dir__, "node_modules"), ENV["NODE_PATH"], global]
   env = { "NODE_PATH" => paths.reject { |p| p.nil? || p.empty? }.join(File::PATH_SEPARATOR) }
   out = IO.popen(env, ["node", "-e", JS_INDEXER], "r+", err: %i[child out]) do |io|
-    io.write(JSON.dump(files))
+    io.write(JSON.dump({ "files" => files, "remix_dirs" => remix_dirs }))
     io.close_write
     io.read
   end
@@ -1064,9 +1170,17 @@ if $PROGRAM_NAME == __FILE__
   end
 
   # 1. INDEX
-  files = Dir.glob("**/*.{rb,py,js,jsx,mjs,cjs,ts,tsx}", base: repo)
-             .reject { |f| f.split("/").any? { |p| SKIP_DIRS.include?(p) } || f.end_with?(".d.ts", ".min.js") }
-             .sort # glob order depends on the filesystem; sorted, the same code always traces the same way
+  # which files: source_files.rb (skips tests, vendored and browser code); sorted, since glob order depends on the
+  # filesystem and the same code should always trace the same way
+  files = SourceFiles.list(repo).sort
+  # Remix / React Router file routes: <pkg>/app/routes/ where <pkg>/package.json depends on Remix
+  remix_dirs = files.grep(JS_EXT).filter_map { |f| f[%r{\A(.*/)?app/routes/}] }.uniq.select do |d|
+    File.read(File.join(repo, d.delete_suffix("app/routes/"), "package.json")).match?(REMIX_DEP)
+  rescue Errno::ENOENT
+    false
+  end
+  # Drop unit tests (foo.test.ts), except a Remix route that happens to be named like one (projects.$ref.test.ts)
+  files.reject! { |f| f.match?(TEST_FILE) && remix_dirs.none? { |d| f.start_with?(d) && !f.delete_prefix(d).include?("/") } }
   rb_files = files.select { |f| f.end_with?(".rb") }
   py_files = files.select { |f| f.end_with?(".py") }
   js_files = files.grep(JS_EXT)
@@ -1075,7 +1189,8 @@ if $PROGRAM_NAME == __FILE__
   rb = RubyIndexer.new
   rb_files.each { |f| rb.index(f, File.read(File.join(repo, f))) }
   py = index_python(py_files.map { |f| [File.join(repo, f), f] })
-  js = index_js(js_files.map { |f| [File.join(repo, f), f] })
+  log(:index, "Remix file routes in #{remix_dirs.join(', ')}") if remix_dirs.any?
+  js = index_js(js_files.map { |f| [File.join(repo, f), f] }, remix_dirs)
 
   defs = rb.defs + py["defs"] + js["defs"]
   classes = { "rb" => rb.classes, "py" => py["classes"], "js" => js["classes"] }
@@ -1122,6 +1237,11 @@ if $PROGRAM_NAME == __FILE__
     t
   end
 
+  # Every route found, with what happens to it below, for trace.routes.tsv
+  where = ->(r, t) { r["file"] || (r["controller"] && "#{r['controller']}##{r['action']}") || t&.dig("tree", -1, "file").to_s.sub(/:[\d-]+\z/, "") }
+  listing = ghosts.map { |r| ["dropped: no controller action", r, nil] } +
+            routes.zip(traces).map { |r, t| [t["input"].empty? ? (opts[:all] ? "kept (no input)" : "dropped: no input") : "kept", r, t] }
+
   # 4. TRIM: only routes that take input can have BOLA/IDOR
   unless opts[:all]
     dropped = traces.select { |t| t["input"].empty? }
@@ -1134,5 +1254,12 @@ if $PROGRAM_NAME == __FILE__
   File.write(opts[:out], JSON.pretty_generate(traces))
   txt = opts[:out].sub(/\.json\z/, "") + ".txt"
   File.write(txt, traces.map { |t| (["#{t['route']}  ->  #{t['handler']}"] + tree_text(t["tree"])).join("\n") }.join("\n\n") + "\n")
-  log(:done, "wrote #{opts[:out]} and #{txt}")
+  tsv = opts[:out].sub(/\.json\z/, "") + ".routes.tsv"
+  rows = listing.map do |status, r, t|
+    [status, r["verb"], r["path"], r["framework"], where.(r, t), t&.dig("handler"), t ? t["input"].join("+") : ""]
+  end
+  File.write(tsv, ([%w[status verb path framework file handler input]] + rows.sort_by { |row| [row[2], row[1], row[0]] })
+                    .map { |row| row.map { |c| c.to_s.tr("\t\n", "  ") }.join("\t") }.join("\n") + "\n")
+  log(:done, "wrote #{opts[:out]}, #{txt} and #{tsv} (#{listing.size} routes found: " \
+             "#{listing.map(&:first).tally.map { |k, v| "#{v} #{k}" }.join(', ')})")
 end

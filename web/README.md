@@ -23,7 +23,7 @@ Everything for the server is in [`web.rb`](web.rb): routes, background worker an
 
 ## Run it locally
 
-You need Ruby 4.0, a running MongoDB, `tar`, and (to scan JS/TS repos) `node`. From the repo root:
+You need Ruby 4.0, a running MongoDB, and (to scan JS/TS repos) `node`. From the repo root:
 
 ```bash
 bundle install
@@ -160,7 +160,8 @@ Changes can take a few minutes to apply. A `redirect_uri_mismatch` error from Go
 | `VISIT_EMAILS` | `0` to stop the email for each page visit by a signed-in user (visits are still recorded in the `visits` collection; signed-out visits are never emailed). Repeat views of the same page by the same visitor within `VISIT_EMAIL_QUIET` minutes, and bots, are never emailed. | on, `10` |
 | `DAILY_SUMMARY`, `DAILY_SUMMARY_HOUR` | Daily email to `NOTIFY_EMAIL` with the last 24 hours of visits, new users, scans, results and contact messages, sent at this hour (UTC). `0` turns it off. Admins can preview it at `/admin/daily-summary` (add `?send=1` to send it now). On an eco dyno that sleeps, it's sent when the dyno wakes. | on, `6` |
 | `ANALYZE_BATCH`, `ANALYZE_JOBS` | Routes per LLM call, and LLM calls in parallel, for the analysis. Results appear on the scan page as each call finishes (`analyze_bola.rb --partial`), so smaller batches show results sooner. | `5`, `4` |
-| `MAX_REPO_MB` | Refuse repos bigger than this after cloning | `500` |
+| `MAX_REPO_MB` | Refuse repos with more code than this for the tracer to read: its source files outside tests, vendored and browser folders ([`source_files.rb`](../source_files.rb)), not the whole repo | `500` |
+| `MAX_DOWNLOAD_MB` | Refuse repo archives bigger than this, as downloaded (compressed) | `1000` |
 | `MAX_QUEUE` | Refuse new scans when this many are waiting | `10` |
 
 ## What's stored
@@ -203,6 +204,7 @@ Emails are sent in the background; the server log shows `[email] sent: ...` or w
 
 ## Limits
 
-- Public repos over https only. GitHub, GitLab and Bitbucket repos are downloaded as a `.tar.gz` of the default branch (no `git` needed, which matters on Heroku-24, where `git` exists only at build time). Other hosts, allowed with `ALLOWED_GIT_HOSTS="*"`, use a shallow `git clone` and need `git` on the server. LFS files and submodules are not fetched.
-- Time limits: 3 minutes to clone, 15 minutes to trace, 15 minutes to analyze.
+- Public repos over https only. GitHub, GitLab and Bitbucket repos are downloaded as a `.tar.gz` of the default branch (no `git` needed, which matters on Heroku-24, where `git` exists only at build time). It's unpacked as it arrives ([`tar_stream.rb`](tar_stream.rb)), and only the files the tracer reads are written to disk (its code, `package.json` files and Rails views; [`source_files.rb`](../source_files.rb)). The archive itself is never stored, so a repo that's mostly assets, docs or frontend code needs little disk. Other hosts, allowed with `ALLOWED_GIT_HOSTS="*"`, use a shallow `git clone` and need `git` on the server. LFS files and submodules are not fetched.
+- Size limits: `MAX_DOWNLOAD_MB` for the archive and `MAX_REPO_MB` for the code the tracer reads. The second limit stops the download as soon as it's passed.
+- Time limits: 3 minutes to download and unpack (or clone), 15 minutes to trace, 15 minutes to analyze.
 - There's no login or rate limit per visitor. The queue cap and the host list are the only guards, and every analysis click costs LLM calls (about one per 10 routes). Set `ANALYZE=0` if you don't want to pay for anyone's scans.

@@ -2,7 +2,8 @@
 # web.rb — Variablee Code: the web app around route_tracer.rb and analyze_bola.rb.
 #
 # Anyone can paste a git repo URL and start a scan. Each scan:
-#   1. CLONE   git clone --depth 1 into a temp folder on the dyno's disk
+#   1. CLONE   download the repo's .tar.gz and unpack, as it arrives, only the files the tracer reads
+#              (source_files.rb) into a temp folder on the dyno's disk (other hosts: git clone --depth 1)
 #   2. TRACE   ruby route_tracer.rb <clone> --with-source   (the route list and call trees)
 #              -> results in Mongo (`scans`); the full trace is kept compressed (`scan_traces`); the clone is deleted
 #   3. ANALYZE when the visitor clicks "Run the analysis": ruby analyze_bola.rb on the kept trace
@@ -26,7 +27,8 @@
 #   ADMIN_EMAILS       see every user's scans (default sella.rafaeli@gmail.com); everyone else sees only their own
 #   ALLOWED_GIT_HOSTS  comma-separated hosts users may clone from (default github.com,gitlab.com,bitbucket.org;
 #                      `*` allows any https host)
-#   MAX_REPO_MB        refuse repos bigger than this after cloning (default 500)
+#   MAX_REPO_MB        refuse repos with more code than this for the tracer to read (default 500)
+#   MAX_DOWNLOAD_MB    refuse repo archives bigger than this, compressed (default 1000)
 #   MAX_QUEUE          refuse new scans when this many are waiting (default 10)
 #
 # Scans run one at a time in a background thread, so run one web process (Heroku: one dyno).
@@ -44,6 +46,8 @@ require "digest"
 require "net/http"
 require_relative "../llm"
 require_relative "../pricing"
+require_relative "../source_files"
+require_relative "tar_stream"
 
 Encoding.default_external = Encoding::UTF_8 # trace files and logs are UTF-8 even under a C/ASCII locale
 LLM.load_dotenv
@@ -53,7 +57,8 @@ TRACER_DIR    = File.expand_path("..", __dir__) # route_tracer.rb, analyze_bola.
 CLONE_TIMEOUT = 180 # seconds
 TRACE_TIMEOUT = 900
 ANALYZE_TIMEOUT = 900
-MAX_REPO_MB   = Integer(ENV.fetch("MAX_REPO_MB", "500"))
+MAX_REPO_MB   = Integer(ENV.fetch("MAX_REPO_MB", "500")) # code the tracer reads (SourceFiles), not the whole repo
+MAX_DOWNLOAD_MB = Integer(ENV.fetch("MAX_DOWNLOAD_MB", "1000")) # the .tar.gz as downloaded
 MAX_QUEUE     = Integer(ENV.fetch("MAX_QUEUE", "10"))
 MAX_LOG_CHARS = 200_000
 MAX_TREE_CHARS = 3_000_000 # keeps a scan document under Mongo's 16 MB limit
@@ -62,7 +67,7 @@ ACTIVE        = %w[queued cloning tracing analysis_queued analyzing].freeze # a 
 NOTIFY_EMAIL  = ENV.fetch("NOTIFY_EMAIL", "sella.rafaeli@gmail.com")
 POSTMARK_FROM = ENV.fetch("POSTMARK_FROM", "sella@indydevs.com")
 MAX_TRACE_BYTES = 15_000_000 # compressed trace kept for the analysis must fit in one Mongo document
-FRAMEWORKS    = %w[Rails Sinatra Flask FastAPI Django Express Koa Fastify NestJS].freeze
+FRAMEWORKS    = %w[Rails Sinatra Flask FastAPI Django Express Koa Fastify NestJS Remix].freeze
 FINDING_KEYS  = %w[rank score verdict route handler framework object data_access auth_checks evidence reason fix llm
                    reused_from analyzed_at].freeze
 VERDICT_ORDER = { "likely" => 0, "possible" => 1, "unlikely" => 2, "error" => 3 }.freeze
@@ -352,8 +357,9 @@ def archive_url(url)
   end
 end
 
-# Download `url` to `file`, following redirects, giving up past `max_bytes` or `timeout` seconds.
-def download(url, file, max_bytes:, timeout:, cancel_id: nil)
+# Download `url`, following redirects, handing each piece to the block; gives up past `max_bytes` or `timeout`
+# seconds. Returns the bytes downloaded.
+def download(url, max_bytes:, timeout:, cancel_id: nil)
   deadline = Time.now + timeout
   5.times do
     uri = URI.parse(url)
@@ -364,14 +370,12 @@ def download(url, file, max_bytes:, timeout:, cancel_id: nil)
           url = URI.join(url, res["location"]).to_s
         when Net::HTTPSuccess
           bytes = 0
-          File.open(file, "wb") do |f|
-            res.read_body do |chunk|
-              bytes += chunk.bytesize
-              raise format("repo archive is over %d MB", max_bytes / 1_048_576) if bytes > max_bytes
-              raise "download took longer than #{timeout}s" if Time.now > deadline
-              raise Canceled, "canceled" if cancel_id && cancel_requested?(cancel_id)
-              f.write(chunk)
-            end
+          res.read_body do |chunk|
+            bytes += chunk.bytesize
+            raise format("repo archive is over %d MB (MAX_DOWNLOAD_MB)", max_bytes / 1_048_576) if bytes > max_bytes
+            raise "download took longer than #{timeout}s" if Time.now > deadline
+            raise Canceled, "canceled" if cancel_id && cancel_requested?(cancel_id)
+            yield chunk
           end
           return bytes
         when Net::HTTPNotFound, Net::HTTPUnauthorized, Net::HTTPForbidden
@@ -386,23 +390,28 @@ def download(url, file, max_bytes:, timeout:, cancel_id: nil)
 end
 
 # Put the repo's default branch in `repo_dir`; returns the commit id ("" when unknown).
+# A downloaded archive is unpacked as it arrives, keeping only the files the tracer reads (SourceFiles.needed?),
+# so a repo that is mostly assets, docs or frontend code needs little disk; too much code stops the download.
 def fetch_repo(id, env, url, work, repo_dir)
   if (archive = archive_url(url))
-    file = File.join(work, "repo.tar.gz")
     append_log(id, "$ download #{archive}\n")
-    bytes = download(archive, file, max_bytes: MAX_REPO_MB * 1_048_576, timeout: CLONE_TIMEOUT, cancel_id: id)
-    append_log(id, format("downloaded %.1f MB\n", bytes / 1_048_576.0))
-    # git-made archives (GitHub, GitLab) record the commit in their first header: "comment=<sha>"
-    head = Zlib::GzipReader.open(file) { |gz| gz.read(2048) }.to_s rescue ""
-    commit = head[/comment=([0-9a-f]{40})/, 1]
-    out = File.join(work, "unpacked")
-    FileUtils.mkdir_p(out)
-    ok, = run(id, env, ["tar", "-xzf", file, "-C", out, "--no-same-owner"], chdir: work, timeout: CLONE_TIMEOUT)
-    top = Dir.children(out)
-    raise "could not unpack the repo archive" unless ok && top.size == 1 && File.directory?(File.join(out, top[0]))
-    File.rename(File.join(out, top[0]), repo_dir)
-    FileUtils.rm_f(file)
-    commit || top[0][/[0-9a-f]{7,40}\z/].to_s # Bitbucket names the folder owner-repo-<short sha>
+    FileUtils.mkdir_p(repo_dir)
+    code = 0
+    tar = TarStream.new(repo_dir) do |path, size|
+      next false unless SourceFiles.needed?(path)
+      code += size if SourceFiles.code?(path)
+      raise format("repo has over %d MB of code to trace (MAX_REPO_MB)", MAX_REPO_MB) if code > MAX_REPO_MB * 1_048_576
+      true
+    end
+    bytes = download(archive, max_bytes: MAX_DOWNLOAD_MB * 1_048_576, timeout: CLONE_TIMEOUT, cancel_id: id) do |chunk|
+      tar << chunk
+    end
+    tar.finish
+    raise "the repo archive is empty" unless tar.top
+    append_log(id, format("downloaded %.1f MB; kept %d files (%.1f MB) the tracer reads\n",
+                          bytes / 1_048_576.0, tar.kept_files, tar.kept_bytes / 1_048_576.0))
+    # git-made archives (GitHub, GitLab) record the commit; Bitbucket names the folder owner-repo-<short sha>
+    tar.commit || tar.top[/[0-9a-f]{7,40}\z/].to_s
   else
     ok, = run(id, env, ["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1", "--single-branch",
                         "--no-tags", "--", url, repo_dir], chdir: work, timeout: CLONE_TIMEOUT)
@@ -411,10 +420,6 @@ def fetch_repo(id, env, url, work, repo_dir)
   end
 rescue Errno::ENOENT => e
   raise e.message.include?("git") ? "git isn't installed on this server, so only GitHub, GitLab and Bitbucket repos can be scanned" : e.message
-end
-
-def dir_mb(dir)
-  Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).sum { |f| File.size?(File.join(dir, f)) || 0 } / 1_048_576.0
 end
 
 # The fields of a trace worth showing; the code itself (sources, source_text) is left out.
@@ -441,9 +446,10 @@ def scan(id)
   event(id, "Scan started", send_email: false)
   commit = fetch_repo(id, env, doc["repo_url"], work, repo_dir)
   repo_dir = File.realpath(repo_dir)
-  size = dir_mb(repo_dir)
-  raise format("repo is %.0f MB, over the %d MB limit", size, MAX_REPO_MB) if size > MAX_REPO_MB
-  update(id, "commit" => commit, "repo_mb" => size.round(1))
+  # Only the code the tracer reads counts (a git clone still has everything else on disk).
+  size = SourceFiles.bytes(repo_dir) / 1_048_576.0
+  raise format("repo has %.0f MB of code to trace, over the %d MB limit (MAX_REPO_MB)", size, MAX_REPO_MB) if size > MAX_REPO_MB
+  update(id, "commit" => commit, "code_mb" => size.round(1))
 
   # 2. TRACE
   update(id, "status" => "tracing")

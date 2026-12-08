@@ -337,6 +337,7 @@ To add a test app: add it to `fetch.sh`, clone it, add an entry to `expected.yml
 | File | Purpose |
 |---|---|
 | `route_tracer.rb` | Index, routes, trace, trim, output |
+| `source_files.rb` | Which files of a repo the tracer reads (shared with the web page) |
 | `analyze_bola.rb` | LLM analysis and ranking |
 | `llm.rb` | Shared Anthropic/OpenAI client and `.env` loader |
 | `package.json`, `package-lock.json` | Pin TypeScript 5, the JS/TS parser (`npm install`) |
@@ -348,6 +349,7 @@ To add a test app: add it to `fetch.sh`, clone it, add an entry to `expected.yml
 | `test_repos/scoreboard.json` | Latest result per test app |
 | `test_repos/README.md` | How the tests work, and notes on each app's bugs |
 | `web/web.rb`, `web/README.md` | The web page: scan a repo from the browser, results in Mongo |
+| `web/tar_stream.rb` | Unpacks a downloaded repo as it arrives, keeping only the files the tracer reads |
 | `Gemfile`, `Gemfile.lock`, `Procfile`, `app.json`, `requirements.txt`, `.slugignore` | Heroku setup for the web page (see [web/README.md](web/README.md)) |
 
 Not committed: the cloned apps (`test_repos/aegra-v0.9.6/`, `test_repos/node/`, `test_repos/ruby/`, `test_repos/python/`), each run's output (`test_repos/results/`) and your `.env`.
