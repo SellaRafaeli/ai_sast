@@ -248,6 +248,8 @@ Edge labels: `handler`, `before_filter`, `call` (resolved), `model_call` (data a
 
 **`bola_report.md`**: a ranked table of every route (score 0–100, verdict `likely`/`possible`/`unlikely`, object, reason), then details for likely and possible ones: data access, auth checks seen, evidence (file:line) and a suggested fix. **`bola_report.json`** has the same data.
 
+Each likely or possible route also has a **training-data probability** (`training_data_probability`, 0–100, with a `training_data_reason`): the model's own estimate of how likely it "found" the bug because the codebase, or a write-up of the bug, was in its training data. It never changes the score, since a recalled bug can still be real. Expect high values on well-known vulnerable apps like the test apps above. It's a hint, not a measurement: a model can't inspect its training data, so a low value doesn't prove the finding came from the code. The decision model gives the probability without a reason.
+
 **Mongo** (database from `MONGO_URL`): `defs` (the index), `routes`, `traces`, `findings`. Each run replaces that repo's earlier data.
 
 ## How it works

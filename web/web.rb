@@ -69,7 +69,7 @@ POSTMARK_FROM = ENV.fetch("POSTMARK_FROM", "sella@indydevs.com")
 MAX_TRACE_BYTES = 15_000_000 # compressed trace kept for the analysis must fit in one Mongo document
 FRAMEWORKS    = %w[Rails Sinatra Flask FastAPI Django Express Koa Fastify NestJS Remix].freeze
 FINDING_KEYS  = %w[rank score verdict route handler framework object data_access auth_checks evidence reason fix llm
-                   reused_from analyzed_at].freeze
+                   training_data_probability training_data_reason reused_from analyzed_at].freeze
 VERDICT_ORDER = { "likely" => 0, "possible" => 1, "unlikely" => 2, "error" => 3 }.freeze
 # The repo the scan form starts with: Aegra at the v0.9.6 commit, which has known BOLAs (CVE-2026-44504).
 DEFAULT_SCAN_URL = "https://github.com/aegra/aegra/commit/d7d80c850010a9c5a3d2be59254c19b9eb0e25dd"
@@ -2983,6 +2983,8 @@ __END__
       <% if present?(f['data_access']) %><dt>Data access</dt><dd class="mono"><%= h f['data_access'] %></dd><% end %>
       <% if present?(f['auth_checks']) %><dt>Auth checks</dt><dd><%= h f['auth_checks'] %></dd><% end %>
       <% if present?(f['evidence']) %><dt>Evidence</dt><dd class="mono"><%= h f['evidence'] %></dd><% end %>
+      <% if f['training_data_probability'] %><dt title="The model's own estimate of how likely it found this because the codebase, or a write-up of the bug, was in its training data. A hint, not a measurement; it doesn't affect the score.">From training data</dt>
+        <dd><b><%= h f['training_data_probability'] %>%</b> likely <span class="muted">(model's own estimate)</span><% if present?(f['training_data_reason']) %>: <%= h f['training_data_reason'] %><% end %></dd><% end %>
     </dl>
     <% if present?(f['fix']) %><div class="fix"><b>Fix:</b> <%= h f['fix'] %></div><% end %>
   </div>

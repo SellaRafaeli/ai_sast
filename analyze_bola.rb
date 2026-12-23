@@ -9,6 +9,7 @@
 #   1. LOAD     read trace.json (must be produced with --with-source)
 #   2. BATCH    pack routes into batches of up to --batch routes / --max-chars characters
 #   3. ASK      one LLM call per batch: a JSON verdict + 0..100 score per route
+#               + for flagged routes, the model's own 0..100 estimate that it recalled the bug from its training data
 #   4. RANK     sort all routes by score
 #   5. OUTPUT   bola_report.json (all fields) + bola_report.md (ranked table + details)
 #               + --calls FILE: each LLM call's full prompt, answer and billed tokens (JSON lines)
@@ -52,6 +53,15 @@ SYSTEM_PROMPT = BOLA_DEFINITION + "\n" + <<~TXT
     50-79   probably vulnerable, but some relevant code is missing or a check is ambiguous
     20-49   a check exists but looks weak, partial, or easy to bypass (e.g. checks role, not ownership)
     0-19    properly scoped or authorized, or no user-controlled object identifier
+
+  Training-data recall: models sometimes "find" a vulnerability because they saw this codebase, or a write-up of
+  the bug (CVE, advisory, fix commit, CTF or training-app solution), in their training data. For each route you flag,
+  also estimate 0-100 how likely it is that you found it for that reason rather than from the code shown:
+    80-100  you recognise this project and recall this specific vulnerability, or a write-up or fix of it
+    40-79   you recognise the project and it is known for vulnerabilities like this one
+    10-39   the project looks public or familiar, but you recall no such vulnerability in it
+    0-9     you don't recognise the code
+  Judge the code first. This estimate must not change the verdict or the score: a recalled bug can still be real.
 TXT
 
 # What the decision model (LLM_API=decisions) is asked about each route. It answers with probabilities only, so "bola"
@@ -60,7 +70,9 @@ DECISION_QUESTIONS = {
   "bola"     => "Does this route contain a BOLA/IDOR, as defined in the instructions?",
   "user_id"  => "Does the request carry an identifier of an object that the caller controls?",
   "accessed" => "Does the code read, change or delete the object that identifier selects?",
-  "unscoped" => "Is there no ownership, tenant or policy check tying that object to the current user?"
+  "unscoped" => "Is there no ownership, tenant or policy check tying that object to the current user?",
+  "training_data" => "Is this route from a publicly known codebase whose BOLA/IDOR in this route was described in your training " \
+                     "data (the code, a CVE, an advisory, a fix or a write-up), so that you would find it by recall?"
 }.freeze
 
 def decision_result(answers)
@@ -70,7 +82,20 @@ def decision_result(answers)
   { "verdict" => score >= 80 ? "likely" : score >= 50 ? "possible" : "unlikely", "score" => score,
     "reason" => "Decision model: #{pct['bola']} likely to be a BOLA (caller-controlled ID #{pct['user_id']}, object read or " \
                 "changed with it #{pct['accessed']}, no check tying it to the user #{pct['unscoped']}). " \
-                "This model gives probabilities only, without evidence or a fix." }
+                "This model gives probabilities only, without evidence or a fix.",
+    "training_data_probability" => answers["training_data"] && (answers["training_data"] * 100).round }
+end
+
+FLAGGED = %w[likely possible].freeze
+
+# Clean up the training-data estimate of one result: an integer 0-100 on flagged routes (nil when the model gave none),
+# and absent on the others, where no vulnerability was found that could have been recalled.
+def with_training_data(result)
+  r = result.reject { |k, _| k.start_with?("training_data_") }
+  return r unless FLAGGED.include?(r["verdict"])
+  pct = result["training_data_probability"].to_s[/\A\s*(\d+(?:\.\d+)?)\s*%?\s*\z/, 1]
+  r.merge("training_data_probability" => pct && pct.to_f.round.clamp(0, 100),
+          "training_data_reason" => result["training_data_reason"].to_s)
 end
 
 def route_block(id, text) = "===== ROUTE #{id} =====\n#{text}"
@@ -92,6 +117,8 @@ def batch_prompt(items)
       "evidence":    file:line references for the decisive code
       "reason":      1-3 sentences explaining the verdict
       "fix":         one sentence on how to fix it, or "" if not vulnerable
+      "training_data_probability": integer 0-100, how likely you found this from training data (see the rubric), or null if "unlikely"
+      "training_data_reason": one sentence: the project, CVE or write-up you recognise, or why you don't, or "" if "unlikely"
   TXT
 end
 
@@ -151,7 +178,7 @@ log(:llm, LLM.describe)
 # route's share is estimated: its characters times the call's billed input tokens per character.
 def analyze(items, index, total)
   prompt = LLM.decisions? ? route_block(items[0][0], items[0][2]) : batch_prompt(items)
-  max_tokens = 400 * items.size + 1000
+  max_tokens = 450 * items.size + 1000
   log_request(items, prompt, index, total, max_tokens)
   log_started(items)
   answer, text, usage, attempts = nil, "", Hash.new(0), 0
@@ -178,7 +205,7 @@ def analyze(items, index, total)
   results = items.each_with_index.map do |(id, t, _text), j|
     r = by_id[id] || { "verdict" => "error", "score" => nil, "reason" => "missing from the LLM answer" }
     { "route" => t["route"], "framework" => t["framework"], "handler" => t["handler"], "input" => t["input"],
-      "repo" => t["repo"], "llm" => llm_ref(call, call_routes[j]) }.merge(r.reject { |k, _| k == "id" })
+      "repo" => t["repo"], "llm" => llm_ref(call, call_routes[j]) }.merge(with_training_data(r.reject { |k, _| k == "id" }))
   end
   [results, call]
 rescue LLM::Error => e
@@ -265,7 +292,7 @@ workers = Array.new([opts[:jobs], batches.size].min) do
       res, call = analyze(b, i, batches.size)
       call["seconds"] = (Time.now - t0).round(1)
       results[i] = res
-      flagged = res.count { |r| %w[likely possible].include?(r["verdict"]) }
+      flagged = res.count { |r| FLAGGED.include?(r["verdict"]) }
       mutex.synchronize do
         %w[input_tokens output_tokens].each { |k| usage_total[k] += call[k].to_i }
         usage_total["calls"] += 1
@@ -278,7 +305,8 @@ workers = Array.new([opts[:jobs], batches.size].min) do
                   "#{call['reasoning_tokens'] ? " (#{call['reasoning_tokens']} of them hidden reasoning)" : ''}" \
                   "#{call['error'] ? " - FAILED: #{call['error'][0, 150]}" : ''}")
         res.sort_by { |r| -r["score"].to_i }.each do |r|
-          log(:verdict, format("%3s  %-8s  %s", r["score"] || "-", r["verdict"], r["route"]))
+          log(:verdict, format("%3s  %-8s  %s", r["score"] || "-", r["verdict"], r["route"]) +
+                        (r["training_data_probability"] ? "  (#{r['training_data_probability']}% from training data)" : ""))
         end
       end
     end
@@ -308,15 +336,19 @@ md << "Verdicts: #{counts.map { |k, v| "#{v} #{k}" }.join(', ')}."
 md << ""
 md << "Scores are the model's estimate from a partial static trace — treat them as a triage order, not proof."
 md << ""
+md << "**Training data** is the model's own estimate of how likely it found the bug because the codebase or a write-up of the bug " \
+      "was in its training data, not from the code alone. It doesn't affect the score. Models can't inspect their training data, so it's a hint, not a measurement."
+md << ""
 md << "## Ranking"
 md << ""
-md << "| # | Score | Verdict | Route | Handler | Object | Why |"
-md << "|---|---|---|---|---|---|---|"
+md << "| # | Score | Verdict | Training data | Route | Handler | Object | Why |"
+md << "|---|---|---|---|---|---|---|---|"
+training = ->(r) { r["training_data_probability"] ? "#{r['training_data_probability']}%" : "-" }
 ranked.each do |r|
-  md << "| #{r['rank']} | #{r['score'] || '-'} | #{r['verdict']} | `#{cell[r['route']]}` | #{cell[r['handler']]} | " \
+  md << "| #{r['rank']} | #{r['score'] || '-'} | #{r['verdict']} | #{training[r]} | `#{cell[r['route']]}` | #{cell[r['handler']]} | " \
         "#{cell[r['object']]} | #{cell[r['reason']]} |"
 end
-flagged = ranked.select { |r| %w[likely possible].include?(r["verdict"]) }
+flagged = ranked.select { |r| FLAGGED.include?(r["verdict"]) }
 if flagged.any?
   md << ""
   md << "## Details (likely and possible)"
@@ -330,6 +362,8 @@ if flagged.any?
     md << "- **Auth checks:** #{r['auth_checks']}"
     md << "- **Evidence:** #{r['evidence']}" unless r["evidence"].to_s.empty?
     md << "- **Why:** #{r['reason']}"
+    md << "- **Found from training data:** #{training[r] == '-' ? 'no estimate' : "#{training[r]} likely"}" \
+          "#{r['training_data_reason'].to_s.empty? ? '' : " (#{cell[r['training_data_reason']]})"}"
     md << "- **Fix:** #{r['fix']}" unless r["fix"].to_s.empty?
   end
 end
