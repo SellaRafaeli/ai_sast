@@ -11,7 +11,7 @@
 # Pipeline (each step logs what it does):
 #   1. INDEX   parse every .rb (Prism), .py (python3 ast) and .js/.ts (node + typescript)
 #              file into defs = {id, name, owner(class), file, lines, calls[]} -> Mongo `defs`
-#   2. ROUTES  find routes: Rails routes.rb, Sinatra, Flask/FastAPI, Django urls.py,
+#   2. ROUTES  find routes: Rails routes.rb, Sinatra, Flask/FastAPI, Django urls.py, DRF routers (viewsets),
 #              Express/Koa/Fastify (app.get(...)), NestJS (@Controller/@Get),
 #              Remix / React Router file routes (app/routes/*: loader = GET, action = POST) -> Mongo `routes`
 #   3. TRACE   BFS from each handler: look up each call name in the index,
@@ -404,27 +404,146 @@ PY_INDEXER = <<~'PY'
           return x.annotation is not None and call_of(x.annotation)[0] in framework_types
       return [x.arg for x in pos + a.kwonlyargs if x.arg not in dep and x.arg not in skip and not injected(x)]
 
+  def const_str(e):
+      return e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None
+
+  def ref_of(e):  # a class reference -> (module hint, name): Foo -> (None, 'Foo'), views.Foo -> ('views', 'Foo')
+      if isinstance(e, ast.Subscript): e = e.value  # Generic[T]
+      if isinstance(e, ast.Name): return (None, e.id)
+      if isinstance(e, ast.Attribute):
+          chain = [e.attr]; v = e.value
+          while isinstance(v, ast.Attribute):
+              chain.insert(0, v.attr); v = v.value
+          if isinstance(v, ast.Name):
+              return ('.'.join([v.id] + chain[:-1]), chain[-1])
+      return (None, None)
+
+  # ── Django REST Framework ──
+  # Base classes from DRF itself (not in the repo) -> the standard viewset actions they bring
+  DRF_ACTIONS = {'ModelViewSet': ['list', 'create', 'retrieve', 'update', 'partial_update', 'destroy'],
+                 'ReadOnlyModelViewSet': ['list', 'retrieve'], 'ListModelMixin': ['list'],
+                 'CreateModelMixin': ['create'], 'RetrieveModelMixin': ['retrieve'],
+                 'UpdateModelMixin': ['update', 'partial_update'], 'DestroyModelMixin': ['destroy']}
+  # What a router maps each standard action to: (action, verb, on the detail URL?)
+  DRF_STD = [('list', 'GET', False), ('create', 'POST', False), ('retrieve', 'GET', True),
+             ('update', 'PUT', True), ('partial_update', 'PATCH', True), ('destroy', 'DELETE', True)]
+  _OBJ = ['get_object', 'get_queryset', 'filter_queryset', 'check_object_permissions']
+  # The viewset hooks DRF's built-in action calls, which the app may override (and the serializer methods it reaches)
+  DRF_HOOKS = {'list': (['get_queryset', 'filter_queryset', 'paginate_queryset', 'get_serializer_class', 'get_serializer'], []),
+               'retrieve': (_OBJ + ['get_serializer_class', 'get_serializer'], []),
+               'create': (['get_serializer_class', 'get_serializer', 'perform_create'], ['validate', 'create']),
+               'update': (_OBJ + ['get_serializer_class', 'get_serializer', 'perform_update'], ['validate', 'update']),
+               'partial_update': (_OBJ + ['get_serializer_class', 'get_serializer', 'perform_update'], ['validate', 'update']),
+               'destroy': (_OBJ + ['perform_destroy'], [])}
+  DRF_CODE = {  # what DRF's own (library) code for each action does, shown in place of its source
+      'list': 'queryset = self.filter_queryset(self.get_queryset())\npage = self.paginate_queryset(queryset)\n'
+              'return Response(self.get_serializer(page or queryset, many=True).data)',
+      'retrieve': 'instance = self.get_object()  # get_queryset() -> filter_queryset() -> lookup by the URL id -> check_object_permissions()\n'
+                  'return Response(self.get_serializer(instance).data)',
+      'create': 'serializer = self.get_serializer(data=request.data)\nserializer.is_valid(raise_exception=True)  # serializer validate()\n'
+                'self.perform_create(serializer)  # serializer.save() -> serializer create()\nreturn Response(serializer.data, status=201)',
+      'update': 'instance = self.get_object()  # get_queryset() -> filter_queryset() -> lookup by the URL id -> check_object_permissions()\n'
+                'serializer = self.get_serializer(instance, data=request.data, partial=partial)\nserializer.is_valid(raise_exception=True)\n'
+                'self.perform_update(serializer)  # serializer.save() -> serializer update()\nreturn Response(serializer.data)',
+      'destroy': 'instance = self.get_object()  # get_queryset() -> filter_queryset() -> lookup by the URL id -> check_object_permissions()\n'
+                 'self.perform_destroy(instance)  # instance.delete()\nreturn Response(status=204)'}
+  DRF_CODE['partial_update'] = DRF_CODE['update'].replace('partial=partial', 'partial=True')
+  # Called on every request before the action (APIView.initial): permission checks, which apps override
+  DRF_DISPATCH = ['dispatch', 'initial', 'get_permissions', 'check_permissions']
+
   res = {'defs': [], 'classes': {}, 'routes': [], 'filters': []}
-  django = {}  # urls.py rel path -> its entries: routes, or {'include': 'app.urls', 'prefix': 'api/'}
+  django = {}  # urls.py rel path -> its entries: routes, {'include': 'app.urls', 'prefix': 'api/'} or {'mount': <router expr>, 'prefix': 'api/'}
+  pyclasses = {}  # class name -> [{name, file, line, end, head_end, bases, methods, actions, mappings, attrs}]
+  imports = {}    # rel -> {local name: (module, imported name or None)}
+  renv = {}       # rel -> {'assign': {name: expr}, 'register': [Call], 'named': [Call]} for files that may set up routers
+  suffixes = {}   # dotted module suffix ('api.views', 'views') -> [rel]
+
+  def module_of(rel):
+      parts = rel[:-3].split('/')
+      return parts[:-1] if parts[-1] == '__init__' else parts
+
   for path, rel in json.load(sys.stdin):
       try:
-          tree = ast.parse(open(path, encoding='utf-8', errors='replace').read())
-      except SyntaxError:
+          src = open(path, encoding='utf-8', errors='replace').read()
+          tree = ast.parse(src)
+      except (SyntaxError, ValueError):
+          res['unparsed'] = res.get('unparsed', 0) + 1  # e.g. newer syntax than this python3 knows
           continue
+      mparts = module_of(rel)
+      for i in range(len(mparts)):
+          suffixes.setdefault('.'.join(mparts[i:]), []).append(rel)
 
-      def visit(body, owner):
+      imp = imports[rel] = {}
+      pkg = mparts if rel.endswith('__init__.py') else mparts[:-1]
+      stack = list(tree.body)
+      while stack:  # module-level imports, including those under if/try
+          n = stack.pop()
+          if isinstance(n, (ast.If, ast.Try)):
+              stack.extend(n.body + n.orelse + getattr(n, 'finalbody', []) + [s for h in getattr(n, 'handlers', []) for s in h.body])
+          elif isinstance(n, ast.ImportFrom):
+              base = pkg[:len(pkg) - (n.level - 1)] if n.level else []
+              mod = '.'.join(base + ([n.module] if n.module else []))
+              for a in n.names:
+                  imp[a.asname or a.name] = (mod, a.name)
+          elif isinstance(n, ast.Import):
+              for a in n.names:
+                  imp[a.asname or a.name.split('.')[0]] = (a.name if a.asname else a.name.split('.')[0], None)
+
+      if 'register' in src or 'Router' in src or '.urls' in src:  # may set up DRF routers: keep what evaluating them needs
+          env = renv[rel] = {'assign': {}, 'register': [], 'named': []}
+          for n in ast.walk(tree):
+              if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                  env['assign'][n.targets[0].id] = n.value
+              elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+                  env['assign'][n.target.id] = n.value
+              elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                  if n.func.attr in ('register', 'register_flat') and len(n.args) >= 2: env['register'].append(n)
+                  elif n.func.attr in ('add', 'set_root') and n.args: env['named'].append(n)
+
+      def visit(body, owner, cls=None):
           for node in body:
               if isinstance(node, ast.ClassDef):
                   res['classes'][node.name] = {'superclass': None, 'file': rel,
                       'includes': [b.id if isinstance(b, ast.Name) else getattr(b, 'attr', '?') for b in node.bases]}
-                  visit(node.body, node.name)
+                  first = [min([s.lineno] + [d.lineno for d in s.decorator_list]) for s in node.body
+                           if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+                  info = {'name': node.name, 'file': rel, 'line': node.lineno, 'end': node.end_lineno,
+                          'head_end': max(node.lineno, (first[0] if first else node.end_lineno + 1) - 1),
+                          'bases': [ref_of(b) for b in node.bases], 'methods': {}, 'actions': [], 'mappings': [], 'attrs': {}}
+                  for s in node.body:  # class attributes DRF reads
+                      targets = s.targets if isinstance(s, ast.Assign) else [s.target] if isinstance(s, ast.AnnAssign) else []
+                      for t in targets:
+                          if not isinstance(t, ast.Name) or s.value is None: continue
+                          if t.id in ('lookup_field', 'lookup_url_kwarg') and const_str(s.value):
+                              info['attrs'][t.id] = const_str(s.value)
+                          elif t.id == 'serializer_class':
+                              info['attrs']['serializer_class'] = ref_of(s.value)
+                          elif t.id == 'permission_classes' and isinstance(s.value, (ast.List, ast.Tuple)):
+                              info['attrs']['permission_classes'] = [ref_of(e) for e in s.value.elts]
+                  pyclasses.setdefault(node.name, []).append(info)
+                  visit(node.body, node.name, info)
               elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                   did = f'{rel}:{node.lineno}:{node.name}'
                   res['defs'].append({'id': did, 'name': node.name, 'owner': owner, 'file': rel,
                                       'start': node.lineno, 'end': node.end_lineno, 'calls': calls_in(node),
                                       'params': params_of(node)})
+                  if cls is not None:
+                      cls['methods'][node.name] = did
                   for d in node.decorator_list:
                       f = d.func if isinstance(d, ast.Call) else d
+                      if cls is not None and call_of(d)[0] == 'action':  # DRF @action(detail=..., methods=[...], url_path=...)
+                          kw = {k.arg: k.value for k in d.keywords} if isinstance(d, ast.Call) else {}
+                          ms = kw.get('methods')
+                          ms = [const_str(e).upper() for e in ms.elts if const_str(e)] if isinstance(ms, (ast.List, ast.Tuple)) else []
+                          cls['actions'].append({'name': node.name, 'def_id': did, 'methods': ms or ['GET'],
+                                                 'detail': isinstance(kw.get('detail'), ast.Constant) and kw['detail'].value is True,
+                                                 'url_path': const_str(kw.get('url_path')) or node.name})
+                          continue
+                      # @my_action.mapping.delete: another HTTP method of an @action, handled by this method
+                      if cls is not None and isinstance(f, ast.Attribute) and isinstance(f.value, ast.Attribute) \
+                              and f.value.attr == 'mapping' and isinstance(f.value.value, ast.Name):
+                          cls['mappings'].append({'action': f.value.value.id, 'verb': f.attr.upper(), 'def_id': did})
+                          continue
                       if not isinstance(f, ast.Attribute): continue
                       if f.attr == 'before_request':
                           res['filters'].append({'scope_file': rel, 'def_id': did})
@@ -441,16 +560,29 @@ PY_INDEXER = <<~'PY'
 
       if rel.endswith('urls.py'):  # Django: path('x/', views.fn) / path('x/', Cls.as_view()) / path('x/', include('app.urls'))
           entries = django.setdefault(rel, [])
+          mounted = set()
           for n in ast.walk(tree):
               if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ('path', 're_path') \
                       and len(n.args) >= 2 and isinstance(n.args[0], ast.Constant):
                   view, prefix = n.args[1], django_path(str(n.args[0].value))
-                  if isinstance(view, ast.Call) and isinstance(view.func, ast.Name) and view.func.id == 'include' and view.args:
-                      mod = view.args[0]
+                  if isinstance(view, ast.Call) and isinstance(view.func, ast.Name) and view.func.id == 'include':
+                      mod = view.args[0] if view.args else None
                       if isinstance(mod, ast.Tuple) and mod.elts: mod = mod.elts[0]  # include(('app.urls', 'ns'))
                       if isinstance(mod, ast.Constant) and isinstance(mod.value, str):
                           entries.append({'include': mod.value, 'prefix': prefix})
-                          continue
+                      elif isinstance(mod, ast.Attribute) and mod.attr == 'urls':  # include(router.urls): a DRF router
+                          entries.append({'mount': mod.value, 'prefix': prefix})
+                          mounted.add(id(mod))
+                      continue  # an include() is never a view itself
+          for n in ast.walk(tree):  # urlpatterns += router.urls  /  [...] + router.urls: the router at this file's root
+              if isinstance(n, ast.Attribute) and n.attr == 'urls' and id(n) not in mounted and not isinstance(n.ctx, ast.Store):
+                  entries.append({'mount': n.value, 'prefix': ''})
+          for n in ast.walk(tree):
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ('path', 're_path') \
+                      and len(n.args) >= 2 and isinstance(n.args[0], ast.Constant):
+                  view, prefix = n.args[1], django_path(str(n.args[0].value))
+                  if isinstance(view, ast.Call) and isinstance(view.func, ast.Name) and view.func.id == 'include':
+                      continue
                   r = {'verb': 'ANY', 'path': prefix, 'framework': 'django', 'file': rel}
                   if isinstance(view, ast.Call) and isinstance(view.func, ast.Attribute) and view.func.attr == 'as_view':
                       r['handler_class'] = recv_of(view.func.value)
@@ -463,6 +595,7 @@ PY_INDEXER = <<~'PY'
   def urls_file(mod):
       tail = mod.replace('.', '/') + '.py'
       return next((f for f in django if f == tail or f.endswith('/' + tail)), None)
+  router_mounts = []  # (router expr, urls.py it's in, URL prefix)
   def expand(rel, prefix, seen):
       for e in django[rel]:
           if 'include' in e:
@@ -470,11 +603,204 @@ PY_INDEXER = <<~'PY'
               if tgt and tgt not in seen:
                   expand(tgt, prefix + e['prefix'], seen | {tgt})
               continue
+          if 'mount' in e:
+              router_mounts.append((e['mount'], rel, prefix + e['prefix']))
+              continue
           res['routes'].append(dict(e, path='/' + re.sub(r'/+', '/', prefix + e['path']).lstrip('/')))
   included = {urls_file(e['include']) for es in django.values() for e in es if 'include' in e}
   for rel in django:
       if rel not in included:
           expand(rel, '', {rel})
+
+  # ── DRF routers: router.register('orders', OrderViewSet) -> a viewset's routes ──
+  # A router value is ('root', key, base path) for a router object (DefaultRouter(), NestedSimpleRouter(...)), or
+  # ('item', key, path) for what register() returns where routers nest (drf-extensions, PostHog's
+  # NestedRegistryItem): registering on it nests under the parent's detail URL.
+  def module_files(mod):
+      return suffixes.get(mod, []) if mod else []
+
+  def assigned(name, files, seen):  # the router `name` is bound to in one of `files`
+      for f in files:
+          if f in renv and name in renv[f]['assign'] and (f, name) not in seen:
+              v = ev(renv[f]['assign'][name], f, seen | {(f, name)})
+              if v: return v
+      return None
+
+  def from_module(mod, name, seen):  # `name` imported from `mod`: defined there, or re-exported from inside the package
+      v = assigned(name, module_files(mod), seen)
+      if v or not mod: return v
+      pre = mod.replace('.', '/') + '/'
+      return assigned(name, sorted(f for f in renv if f.startswith(pre) or ('/' + pre) in f), seen)
+
+  aliases = {}  # named handles: routers.add('projects', item) -> routers.projects; routers.set_root(r) -> routers.root
+  regs = {}     # (file, start and end of the call) -> {'root', 'path', 'viewset', 'file'}
+
+  def ev(e, rel, seen=frozenset()):
+      if e is None or len(seen) > 30: return None
+      if isinstance(e, ast.Name):
+          if rel in renv and e.id in renv[rel]['assign'] and (rel, e.id) not in seen:
+              return ev(renv[rel]['assign'][e.id], rel, seen | {(rel, e.id)})
+          mod, name = imports.get(rel, {}).get(e.id, (None, None))
+          return from_module(mod, name, seen) if name else None
+      if isinstance(e, ast.Attribute):
+          if e.attr in aliases: return aliases[e.attr]
+          if isinstance(e.value, ast.Name) and e.value.id in imports.get(rel, {}):  # api.router (module.attribute)
+              mod, name = imports[rel][e.value.id]
+              return from_module(f'{mod}.{name}' if name else mod, e.attr, seen)
+          return None
+      if not isinstance(e, ast.Call): return None
+      name = call_of(e.func)[0] or ''
+      if isinstance(e.func, ast.Attribute) and name in ('register', 'register_flat'):
+          return register(e, rel, seen)
+      if isinstance(e.func, ast.Attribute) and name in ('add', 'set_root'):
+          return ev(e.args[-1], rel, seen)
+      if name.startswith('Nested') and name.endswith('Router') and len(e.args) >= 2 and const_str(e.args[1]):
+          parent = ev(e.args[0], rel, seen)  # drf-nested-routers: NestedSimpleRouter(router, r'orders', lookup='order')
+          lookup = next((const_str(k.value) for k in e.keywords if k.arg == 'lookup'), None) or 'parent'
+          base = parent[2] if parent else ''
+          return ('root', f'{rel}:{e.lineno}:{e.col_offset}', f'{base}/{django_path(const_str(e.args[1]))}/<{lookup}_pk>')
+      if is_router_class(e.func, rel):
+          return ('root', f'{rel}:{e.lineno}:{e.col_offset}', '')
+      return None
+
+  def is_router_class(f, rel):  # DefaultRouter(), or an app's own subclass of one (PostHog's DefaultRouterPlusPlus)
+      ref = ref_of(f)
+      if not ref[1] or not ref[1][:1].isupper(): return False
+      if ref[1].endswith('Router'): return True
+      cls = find_class(ref, rel)
+      return bool(cls) and any(n.endswith('Router') for n in mro(cls)[1])
+
+  def register(e, rel, seen):
+      k = (rel, e.lineno, e.col_offset, e.end_lineno, e.end_col_offset)  # chained calls share their start
+      if k in regs: return regs[k]['node']
+      prefix = const_str(e.args[0])
+      base = ev(e.func.value, rel, seen)
+      if prefix is None or not base: return None
+      prefix = django_path(prefix).strip('/')
+      if base[0] == 'root':
+          path = f'{base[2]}/{prefix}'
+      else:  # nested: under the parent's detail URL, named by the last of parents_query_lookups
+          lk = e.args[3] if len(e.args) > 3 else next((x.value for x in e.keywords if x.arg == 'parents_query_lookups'), None)
+          names = [const_str(x) for x in lk.elts if const_str(x)] if isinstance(lk, (ast.List, ast.Tuple)) else []
+          path = f'{base[2]}/<{names[-1] if names else "parent_lookup"}>/{prefix}'
+      node = ('item', base[1], path)
+      regs[k] = {'root': base[1], 'path': path, 'viewset': ref_of(e.args[1]), 'file': rel, 'node': node}
+      return node
+
+  def find_class(ref, rel, exclude=None):  # the class a reference in `rel` points to, or None (e.g. a library class)
+      mod, name = ref
+      if not name: return None
+      if mod is None and name in imports.get(rel, {}):
+          mod, real = imports[rel][name]
+          name = real or name
+      elif mod is not None:  # views.Foo / app.views.Foo: resolve the first part through this file's imports
+          head, _, rest = mod.partition('.')
+          if head in imports.get(rel, {}):
+              m, n = imports[rel][head]
+              mod = '.'.join(x for x in ([m, n] if n else [m]) + ([rest] if rest else []) if x)
+      cands = [c for c in pyclasses.get(name, []) if c is not exclude]
+      if not cands: return None
+      if mod is None:  # defined in this file, or a star import
+          same = [c for c in cands if c['file'] == rel]
+          return same[0] if same else (cands[0] if len(cands) == 1 else None)
+      files = module_files(mod)
+      hit = [c for c in cands if c['file'] in files]
+      if hit: return hit[0]
+      pre = mod.replace('.', '/') + '/'
+      inside = [c for c in cands if c['file'].startswith(pre) or ('/' + pre) in c['file']]
+      if inside: return inside[0]  # re-exported by the package's __init__
+      return cands[0] if files and len(cands) == 1 else None  # the module isn't in the repo: a library class
+
+  def mro(cls):  # the class and its in-repo ancestors (closest first), and every base class name seen
+      out, names, queue = [], set(), [cls]
+      while queue:
+          c = queue.pop(0)
+          if any(c is x for x in out): continue
+          out.append(c)
+          for b in c['bases']:
+              if b[1]: names.add(b[1])
+              p = find_class(b, c['file'], exclude=c)
+              if p: queue.append(p)
+      return out, names
+
+  def method(chain, name):
+      return next((c['methods'][name] for c in chain if name in c['methods']), None)
+
+  def attr(chain, name):
+      return next(((c['attrs'][name], c['file']) for c in chain if name in c['attrs']), (None, None))
+
+  for _ in range(3):  # named handles can be built from other named handles
+      for rel in sorted(renv):
+          for c in renv[rel]['named']:
+              v = ev(c.args[-1], rel)
+              if not v: continue
+              if c.func.attr == 'set_root': aliases['root'] = v
+              elif len(c.args) >= 2 and const_str(c.args[0]): aliases[const_str(c.args[0])] = v
+  for rel in sorted(renv):
+      for c in renv[rel]['register']:
+          register(c, rel, frozenset())
+  mounts = {}  # router key -> URL prefix it's served under
+  for expr, rel, prefix in router_mounts:
+      v = ev(expr, rel)
+      if v and v[0] == 'root': mounts.setdefault(v[1], prefix)
+
+  synth = {}  # synthetic defs, by id
+  def calls_to(ids):
+      return [{'def_id': i, 'name': i.rsplit(':', 1)[-1], 'recv': 'self'} for i in dict.fromkeys(ids) if i]
+
+  def class_def(cls, chain):  # the viewset's class attributes (queryset, permission_classes, ...) and its permission checks
+      did = f"{cls['file']}:{cls['line']}:{cls['name']}"
+      if did not in synth:
+          ids = [method(chain, m) for m in DRF_DISPATCH]
+          perms, pfile = attr(chain, 'permission_classes')
+          for p in perms or []:
+              pc = find_class(p, pfile)
+              if pc:
+                  pchain = mro(pc)[0]
+                  ids += [method(pchain, 'has_permission'), method(pchain, 'has_object_permission')]
+          synth[did] = {'id': did, 'name': '(class attributes)', 'owner': cls['name'], 'file': cls['file'],
+                        'start': cls['line'], 'end': cls['head_end'], 'calls': calls_to(ids), 'params': []}
+      return did
+
+  def builtin_action(cls, chain, action):  # an action the viewset inherits from DRF: its hooks, as overridden in the repo
+      did = f"{cls['file']}:{cls['line']}:{cls['name']}.{action}"
+      if did not in synth:
+          hooks, ser_methods = DRF_HOOKS[action]
+          ids = [method(chain, h) for h in hooks]
+          ser, sfile = attr(chain, 'serializer_class')
+          sc = ser and find_class(ser, sfile)
+          if sc:
+              schain = mro(sc)[0]
+              ids += [method(schain, m) for m in ser_methods]
+          code = f"# {cls['name']}.{action}: DRF's built-in action (library code, not in the repo). It runs:\n{DRF_CODE[action]}\n"
+          synth[did] = {'id': did, 'name': action, 'owner': cls['name'], 'file': cls['file'], 'start': cls['line'],
+                        'end': cls['line'], 'calls': calls_to(ids), 'params': [], 'code': code}
+      return did
+
+  for k in sorted(regs):
+      r = regs[k]
+      cls = find_class(r['viewset'], r['file'])
+      if not cls: continue
+      chain, base_names = mro(cls)
+      inherited = {a for n in base_names for a in DRF_ACTIONS.get(n, [])}
+      lk = attr(chain, 'lookup_url_kwarg')[0] or attr(chain, 'lookup_field')[0] or 'pk'
+      base = '/' + re.sub(r'/+', '/', mounts.get(r['root'], '') + '/' + r['path'] + '/').lstrip('/')
+      common = {'framework': 'drf', 'file': cls['file'], 'middleware': [{'def_id': class_def(cls, chain)}]}
+      for action, verb, detail in DRF_STD:
+          hid = method(chain, action) or (action in inherited and builtin_action(cls, chain, action))
+          if hid:
+              res['routes'].append(dict(common, verb=verb, path=base + (f'<{lk}>/' if detail else ''), handler_id=hid))
+      done = set()
+      for c in chain:
+          for a in c['actions']:
+              if a['name'] in done: continue
+              done.add(a['name'])
+              path = base + (f'<{lk}>/' if a['detail'] else '') + django_path(a['url_path']).strip('/') + '/'
+              extra = {m['verb']: m['def_id'] for cc in chain for m in cc['mappings'] if m['action'] == a['name']}
+              for verb in list(dict.fromkeys(a['methods'] + list(extra))):
+                  res['routes'].append(dict(common, verb=verb, path=path, handler_id=extra.get(verb, a['def_id'])))
+  res['defs'].extend(synth.values())
+  res['python'] = sys.version.split()[0]
   json.dump(res, sys.stdout)
 PY
 
@@ -485,7 +811,12 @@ def index_python(files)
     io.close_write
     io.read
   end
-  JSON.parse(out)
+  res = JSON.parse(out)
+  if res["unparsed"].to_i.positive?
+    log(:index, "python3 #{res['python']} couldn't parse #{res['unparsed']} of #{files.size} .py files -> skipped " \
+                "(syntax error, or syntax newer than this Python)")
+  end
+  res
 rescue Errno::ENOENT
   log(:index, "python3 not found -> skipping #{files.size} .py files")
   { "defs" => [], "classes" => {}, "routes" => [], "filters" => [] }
@@ -877,6 +1208,8 @@ class Tracer
 
   # The code of one def, read from the repo (capped so one huge method can't blow up the doc).
   def source_of(d)
+    # a def standing for library code (a DRF built-in action) carries a description of it instead
+    return { "id" => d["id"], "label" => label(d), "file" => d["file"], "lines" => "#{d['start']}-#{d['end']}", "code" => d["code"] } if d["code"]
     lines = @file_lines[d["file"]] ||= File.readlines(File.join(@repo, d["file"]))
     body = lines[(d["start"] - 1)...d["end"]] || []
     body = body.first(MAX_SOURCE_LINES) + ["# ... (#{body.size - MAX_SOURCE_LINES} more lines truncated)\n"] if body.size > MAX_SOURCE_LINES
@@ -986,6 +1319,8 @@ class Tracer
 
   # ── call resolution: call {name, recv} inside caller def → [target defs] ──
   def resolve(call, caller)
+    # the indexer already knows the target (a DRF viewset's hooks, found on its own class chain)
+    return [[@store.def_by_id(call["def_id"])].compact, "call"] if call["def_id"]
     name, recv = call["name"], call["recv"]
     lang = lang_of(caller["file"])
 
